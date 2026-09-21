@@ -19,12 +19,12 @@
 
    Add your SSH public key and a descriptive name. Adding SSH keys can also be done from the menu on the left, under **Project Management > Credentials**.
 
-5. Add a startup script using the latest working version of [tools/cluster-setup-verda.sh](tools/cluster-setup-verda.sh).
+5. Add the latest working version of [cluster-setup-verda.sh](../tools/cluster-setup-verda.sh) as a startup script.
 
    If you forget to add the script during instance creation, you can also clone the repo and run the script manually once you've deployed the instance and logged in with SSH.
 
 6. **Deploy now**
 
-Deployment may take a couple minutes. Once the instance is running, open its settings, copy the SSH connection information, and connect. By default, the root user is used. Also write down the public IP, as it'll be needed later for setting up the multi-cloud connection.
+    Deployment may take a couple minutes. Once the instance is running, open its settings, copy the SSH connection information, and connect. By default, the root user is used. Also write down the public IP, as it'll be needed later for setting up the multi-cloud connection.
 
-For further information, consult [Verda's documentation](https://docs.verda.com/cpu-and-gpu-instances/set-up-a-gpu-instance/).
+    For a comprehensive guide, consult [Verda's documentation](https://docs.verda.com/cpu-and-gpu-instances/set-up-a-gpu-instance/).
