@@ -2,7 +2,7 @@
 
 This is a guide for connecting a k8s cluster (CSC cPouta) running the OSS-MLOps Platform to an external k3s cluster (Verda), then offloading ML workloads from the platform's development pipeline to the external cluster. This guide serves as a proof of concept for offloading workloads from the platform to a cluster on a different cloud provider.
 
-> **WIP:** Missing images from [the old guide](https://github.com/Softala-MLOPS/WT26H1-Multi-Cloud-Support/blob/main/Multi-cloud-poc-demo.md). (Make the graphs a bit nicer?)
+> **WIP:** Missing some images and one chart from [the old guide](https://github.com/Softala-MLOPS/WT26H1-Multi-Cloud-Support/blob/main/Multi-cloud-poc-demo.md). (Maybe update images while following this guide to validate that they're up to date?)
 
 ## 1. Architecture overview
 
