@@ -6,9 +6,7 @@ This is a guide for connecting a k8s cluster (CSC cPouta) running the OSS-MLOps 
 
 ## 1. Architecture overview
 
-![MLOps cluster federation](/images/mlops_cluster_federation.png)
-
-*Chart created by Jouni Tuomela*
+![MLOps cluster federation](./assets/cluster-federation.svg)
 
 ### 1.1 The two environments
 
@@ -365,3 +363,5 @@ Brown Ikechukwu Aniebonam, Kosti Kangasmaa, Jouni Tuomela & Eemil Airaksinen (WT
 Qi Zhen & Emanuela Luciani (WT 26H1)
 
 Leevi Vehviläinen (WT 26H2)
+
+Original charts created by Jouni Tuomela. Adjustments by Leevi Vehviläinen.
