@@ -9,8 +9,7 @@
 
 3. Configure the instance:
    - **Location:** Closest location or whatever has the needed resources available.
-   - **OS:** Ubuntu 24.04
-   - **Software:** Docker + latest CUDA version
+   - **OS:** Ubuntu 24.04 + latest CUDA version (choose this from the dropdown menu)
    - **Storage:** 50 GB (included in the OS volume, you can skip the **Additional Storage** section)
 
 > **Note:** Prefer using the same Ubuntu version on both clusters. The multi-cloud setup has been tested to work with a newer Ubuntu version for the OSS-MLOps Platform environment, and 24.04 here, but maximum compatibility is preferred.
@@ -21,7 +20,7 @@
 
 5. Add the latest working version of [cluster-setup-verda.sh](../tools/cluster-setup-verda.sh) as a startup script.
 
-   If you forget to add the script during instance creation, you can also clone the repo and run the script manually once you've deployed the instance and logged in with SSH.
+   If you forget to add the script during instance creation, you can also clone the repo and run the script manually once you've deployed the instance and logged in with SSH. The script has a special flag that needs to be enabled if you need GPU support. Inspect the script's comments for details.
 
 6. **Deploy now**
 
