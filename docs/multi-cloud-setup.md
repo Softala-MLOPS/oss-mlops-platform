@@ -2,7 +2,7 @@
 
 This is a guide for connecting a k8s cluster (CSC cPouta) running the OSS-MLOps Platform to an external k3s cluster (Verda), then offloading ML workloads from the platform's development pipeline to the external cluster. This guide serves as a proof of concept for offloading workloads from the platform to a cluster on a different cloud provider.
 
-> **WIP:** Missing some images and one chart from [the old guide](https://github.com/Softala-MLOPS/WT26H1-Multi-Cloud-Support/blob/main/Multi-cloud-poc-demo.md). (Maybe update images while following this guide to validate that they're up to date?)
+> **WIP:** Missing some images from [the old guide](https://github.com/Softala-MLOPS/WT26H1-Multi-Cloud-Support/blob/main/Multi-cloud-poc-demo.md). (Maybe update images while following this guide to validate that they're up to date?)
 
 ## Contents
 
@@ -16,7 +16,7 @@ This is a guide for connecting a k8s cluster (CSC cPouta) running the OSS-MLOps 
 
 ## 1. Architecture overview
 
-![MLOps cluster federation](./assets/cluster-federation.svg)
+![MLOps cluster federation](./assets/clustering-overview.svg)
 
 ### 1.1 The two environments
 
@@ -269,7 +269,11 @@ You should see the other cluster appear in the "Active Peerings" section.
 
 ## 6. Offload workloads to cluster-b
 
-Liqo requires namespaces to be offloaded **before** scheduling. The OSS-MLOps Platform schedules training workloads under the `kubeflow` namespace. Liqo's default offloading strategy is **LocalAndRemote**, which schedules future pods on the node with the most available resources.
+Liqo requires namespaces to be offloaded before scheduling. The OSS-MLOps Platform schedules training workloads under the `kubeflow` namespace. Liqo's default offloading strategy is **LocalAndRemote**, which schedules future pods on the node with the most available resources.
+
+**Offloading simplification:**
+
+![Offloading chart](./assets/offloading.svg)
 
 ### 6.1 Offload the `kubeflow` namespace
 
@@ -282,7 +286,7 @@ liqoctl offload namespace kubeflow --namespace-mapping-strategy EnforceSameName
 This:
 
 * Enables cross-cluster scheduling
-* Creates a twin namespace on cluster-b
+* Creates the Kubeflow namespace on **cluster-b**
 * Removes the Liqo protective taint
 * Enables automatic remote scheduling
 
@@ -354,12 +358,6 @@ kubectl get pods --all-namespaces -o wide
 
 > **Note:** If the pipeline is run multiple times, it may fail at the **deploy-model** step due to a stale ISVC (InferenceService). If this happens, run `kubectl -n kserve-inference delete isvc wine-quality`, then re-trigger the pipeline.
 
-**Offloading overview:**
-
-![Offloading chart](/images/offloading_chart.png)
-
-*Chart created by Jouni Tuomela*
-
 ## 7. Appendix: Image sharing on MyCSC
 
 ### 7.1 Share images between cPouta projects
@@ -382,4 +380,4 @@ Qi Zhen & Emanuela Luciani (WT 26H1)
 
 Leevi Vehviläinen (WT 26H2)
 
-Original charts created by Jouni Tuomela. Adjustments by Leevi Vehviläinen.
+Original charts by Jouni Tuomela. Updated by Leevi Vehviläinen.
