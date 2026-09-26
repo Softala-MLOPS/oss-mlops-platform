@@ -4,6 +4,16 @@ This is a guide for connecting a k8s cluster (CSC cPouta) running the OSS-MLOps 
 
 > **WIP:** Missing some images and one chart from [the old guide](https://github.com/Softala-MLOPS/WT26H1-Multi-Cloud-Support/blob/main/Multi-cloud-poc-demo.md). (Maybe update images while following this guide to validate that they're up to date?)
 
+## Contents
+
+1. [Architecture overview](#1-architecture-overview)
+2. [Prerequisites](#2-prerequisites)
+3. [Set up the clusters](#3-set-up-the-clusters)
+4. [Install Liqo on both clusters](#4-install-liqo-on-both-clusters)
+5. [Connect the clusters](#5-connect-the-clusters)
+6. [Offload workloads to cluster-b](#6-offload-workloads-to-cluster-b)
+7. [Appendix: Image sharing on MyCSC](#7-appendix-image-sharing-on-mycsc)
+
 ## 1. Architecture overview
 
 ![MLOps cluster federation](./assets/cluster-federation.svg)
