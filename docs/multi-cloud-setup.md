@@ -241,6 +241,14 @@ On **OSS-MLOps Platform**:
 liqoctl peer --kubeconfig ~/.kube/config --remote-kubeconfig cluster-b.yaml
 ```
 
+> **Note:** If cluster-b was recreated (new VM) with the same cluster-id, peering may fail at the authentication step with `Unable to ensure signed nonce secret: nonce secret already exists with a different nonce`. This is a stale nonce left over from the previous peering. Delete it on **OSS-MLOps Platform**:
+>
+> ```bash
+> kubectl delete secret liqo-signed-nonce -n liqo-tenant-cluster-b
+> ```
+>
+> Then re-run the previous command (`liqoctl peer...`)
+
 Validate peering on **both** VMs:
 
 ```bash
