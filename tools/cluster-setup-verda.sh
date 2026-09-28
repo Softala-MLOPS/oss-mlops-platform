@@ -8,12 +8,15 @@ set -euo pipefail
 # What this script does:
 #   1. Installs system dependencies
 #   2. Configures kernel for Kubernetes networking
-#   3. Installs k3s
-#   4. Installs liqoctl and Liqo
-#   5. Exports kubeconfig with public IP
-#   6. Optionally installs NVIDIA toolkit for GPU support
-#   7. Installs NVIDIA device plugin with correct runtimeClassName
-#   8. Fixes TLS certificate for public IP access
+#   3. Optionally installs the NVIDIA container toolkit (GPU support)
+#   4. Installs k3s
+#   5. Sets up the kubeconfig and waits for the k3s API
+#   6. Exports the kubeconfig (cluster-b.yaml) with the public IP
+#   7. Installs liqoctl and Liqo
+#   8. Installs NVIDIA device plugin with correct runtimeClassName (GPU support)
+#
+# The kubeconfig is exported before Liqo is installed so that
+# /root/cluster-b.yaml always exists, even if a later step fails.
 #
 # After this script runs, you still need to:
 #   - Transfer cluster-b.yaml to cPouta
@@ -21,7 +24,7 @@ set -euo pipefail
 #   - Run liqoctl offload commands from cPouta
 #   - Patch ResourceSlice: kubectl patch resourceslice cluster-b -n liqo-tenant-cluster-b --type=merge -p '{"spec":{"resources":{"nvidia.com/gpu":"1"}}}'
 #   - Label virtual node: kubectl label node cluster-b nvidia.com/gpu=true
-#   - For GPU support: ENABLE_NVIDIA_TOOLKIT=true ./ClusterSetupVerda.sh
+#   - For GPU support: ENABLE_NVIDIA_TOOLKIT=true ./cluster-setup-verda.sh
 #
 # Usage: Run as root on a fresh Ubuntu 24.04 VM on Verda
 # ======================================================
@@ -32,6 +35,11 @@ ENABLE_NVIDIA_TOOLKIT="${ENABLE_NVIDIA_TOOLKIT:-false}"
 MARKER="/var/lib/verda-liqo-start.done"
 
 log() { echo "[startup] $(date '+%H:%M:%S') $*"; }
+
+# cloud-init runs startup scripts without $HOME, which makes kubectl and
+# liqoctl fail with "$HOME is not defined". Set it explicitly so the script
+# behaves the same when run by cloud-init and when run over SSH.
+export HOME="${HOME:-/root}"
 
 # Skip if already ran
 if [ -f "$MARKER" ]; then
@@ -108,41 +116,68 @@ if id ubuntu >/dev/null 2>&1; then
     chown -R ubuntu:ubuntu /home/ubuntu/.kube
 fi
 
-# ===== 6. Install liqoctl =====
+# ===== 6. Wait for the k3s API =====
+# k3s was only just started, so give the API server time to come up before
+# anything (liqoctl, kubectl) tries to talk to it.
+log "Waiting for the k3s API to become ready..."
+api_ready=false
+for _ in $(seq 1 60); do
+    if kubectl --kubeconfig /root/.kube/config --request-timeout=5s get nodes >/dev/null 2>&1; then
+        api_ready=true
+        break
+    fi
+    sleep 2
+done
+if [ "$api_ready" != "true" ]; then
+    log "ERROR: k3s API not ready after 120s"
+    exit 1
+fi
+log "k3s API is ready."
+
+# ===== 7. Export kubeconfig with public IP =====
+# This runs before Liqo is installed on purpose: /root/cluster-b.yaml must
+# exist for the transfer step even if the Liqo installation fails later.
+log "Detecting public IP..."
+PUBLIC_IP=$(curl -sf --max-time 10 http://checkip.amazonaws.com || curl -sf --max-time 10 https://ifconfig.me || true)
+PUBLIC_IP=$(printf '%s' "$PUBLIC_IP" | tr -d '[:space:]')
+if [ -z "$PUBLIC_IP" ]; then
+    log "ERROR: could not detect the public IP, cannot build the kubeconfig"
+    exit 1
+fi
+log "Detected public IP: ${PUBLIC_IP}"
+
+# k3s signs its serving certificate for 127.0.0.1 only, so certificate
+# validation fails when connecting through the public IP. Disable it so
+# cPouta can connect without errors.
+log "Disabling TLS verification for public IP access..."
+kubectl config set-cluster default --insecure-skip-tls-verify=true --kubeconfig /root/.kube/config
+
+cp /root/.kube/config /root/cluster-b.yaml
+chmod 600 /root/cluster-b.yaml
+sed -i "s|server: https://127.0.0.1:6443|server: https://${PUBLIC_IP}:6443|" /root/cluster-b.yaml
+
+if ! grep -q "server: https://${PUBLIC_IP}:6443" /root/cluster-b.yaml; then
+    log "ERROR: failed to rewrite the server address in /root/cluster-b.yaml"
+    exit 1
+fi
+log "kubeconfig exported to /root/cluster-b.yaml with public IP"
+
+# ===== 8. Install liqoctl =====
 if ! command -v liqoctl >/dev/null 2>&1; then
     log "Installing liqoctl ${LIQO_VERSION}..."
+    tmp_dir=$(mktemp -d)
     curl --fail -LS \
         "https://github.com/liqotech/liqo/releases/download/${LIQO_VERSION}/liqoctl-linux-amd64.tar.gz" \
-        | tar -xz
-    install -o root -g root -m 0755 liqoctl /usr/local/bin/liqoctl
-    rm -f liqoctl
+        | tar -xz -C "$tmp_dir"
+    install -o root -g root -m 0755 "$tmp_dir/liqoctl" /usr/local/bin/liqoctl
+    rm -rf "$tmp_dir"
 else
     log "liqoctl already installed."
 fi
 
-# ===== 7. Install Liqo on cluster =====
+# ===== 9. Install Liqo on cluster =====
 log "Installing Liqo with cluster-id: ${CLUSTER_ID}..."
-liqoctl install k3s --cluster-id "${CLUSTER_ID}"
-
-# ===== 8. Export kubeconfig with public IP =====
-PUBLIC_IP=$(curl -sf http://checkip.amazonaws.com || curl -sf https://ifconfig.me || echo "UNKNOWN")
-log "Detected public IP: ${PUBLIC_IP}"
-
-cp /etc/rancher/k3s/k3s.yaml /root/cluster-b.yaml
-chmod 600 /root/cluster-b.yaml
-sed -i "s|server: https://127.0.0.1:6443|server: https://${PUBLIC_IP}:6443|" /root/cluster-b.yaml
-
-log "kubeconfig exported to /root/cluster-b.yaml with public IP"
-
-# ===== Fix TLS certificate for public IP access =====
-# k3s generates a self-signed certificate for 127.0.0.1 by default.
-# When connecting via public IP, certificate validation fails.
-# This disables TLS verification so cPouta can connect without errors.
-log "Disabling TLS verification for public IP access..."
-kubectl config set-cluster default --insecure-skip-tls-verify=true
-cp /root/.kube/config /root/cluster-b.yaml
-sed -i "s|server: https://127.0.0.1:6443|server: https://${PUBLIC_IP}:6443|" /root/cluster-b.yaml
-chmod 600 /root/cluster-b.yaml
+liqoctl install k3s --cluster-id "${CLUSTER_ID}" --kubeconfig /root/.kube/config
 
 # ===== Install NVIDIA device plugin (GPU support) =====
 # The standard device plugin yaml does not work with k3s because it runs
