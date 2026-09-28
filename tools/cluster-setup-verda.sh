@@ -15,9 +15,6 @@ set -euo pipefail
 #   7. Installs liqoctl and Liqo
 #   8. Installs NVIDIA device plugin with correct runtimeClassName (GPU support)
 #
-# The kubeconfig is exported before Liqo is installed so that
-# /root/cluster-b.yaml always exists, even if a later step fails.
-#
 # After this script runs, you still need to:
 #   - Transfer cluster-b.yaml to cPouta
 #   - Run liqoctl peer from cPouta
@@ -36,9 +33,6 @@ MARKER="/var/lib/verda-liqo-start.done"
 
 log() { echo "[startup] $(date '+%H:%M:%S') $*"; }
 
-# cloud-init runs startup scripts without $HOME, which makes kubectl and
-# liqoctl fail with "$HOME is not defined". Set it explicitly so the script
-# behaves the same when run by cloud-init and when run over SSH.
 export HOME="${HOME:-/root}"
 
 # Skip if already ran

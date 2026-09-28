@@ -14,3 +14,4 @@ The testing environment is a cPouta VM in CSC and a VM in Verda. The consumer cl
 ## Tools
 
 [cluster-setup-verda.sh](tools/cluster-setup-verda.sh)
+[liqo-cleanup.sh](tools/liqo-cleanup.sh)
