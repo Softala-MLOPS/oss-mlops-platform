@@ -9,9 +9,9 @@ The testing environment is a cPouta VM in CSC and a VM in Verda. The consumer cl
 ## Documentation
 
 [Multi-Cloud Setup Guide](docs/multi-cloud-setup.md)  
-[Verda Instance Setup Guide](docs/verda-instance-setup.md)
+[Verda Instance Setup Guide](docs/verda-instance-setup.md)  
 
 ## Tools
 
-[cluster-setup-verda.sh](tools/cluster-setup-verda.sh)
-[liqo-cleanup.sh](tools/liqo-cleanup.sh)
+[cluster-setup-verda.sh](tools/cluster-setup-verda.sh)  
+[liqo-cleanup.sh](tools/liqo-cleanup.sh)  
