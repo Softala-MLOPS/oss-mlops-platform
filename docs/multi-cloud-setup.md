@@ -2,8 +2,6 @@
 
 This is a guide for connecting a k8s cluster (CSC cPouta) running the OSS-MLOps Platform to an external k3s cluster (Verda), then offloading ML workloads from the platform's development pipeline to the external cluster. This guide serves as a proof of concept for offloading workloads from the platform to a cluster on a different cloud provider.
 
-> **WIP:** Missing some images from [the old guide](https://github.com/Softala-MLOPS/WT26H1-Multi-Cloud-Support/blob/main/Multi-cloud-poc-demo.md). (Maybe update images while following this guide to validate that they're up to date?)
-
 ## Contents
 
 1. [Architecture overview](#1-architecture-overview)
@@ -221,6 +219,7 @@ ls -l cluster-b.yaml
 
 ### 5.2 Fix certificate validation (rewrite server IP in cluster-b.yaml)
 
+
 On **OSS-MLOps Platform**, edit `cluster-b.yaml` and change the server address to the public IP:
 
 ```bash
@@ -231,15 +230,13 @@ nano cluster-b.yaml
 server: https://<cluster-b-public-ip>:6443
 ```
 
-![cluster-b.yaml](/images/cluster-b-yaml.png)
+> **Note:** This might already be correct if you used the latest `cluster-setup-verda.sh` install script.
 
 Verify the connection:
 
 ```bash
 kubectl --kubeconfig cluster-b.yaml get nodes
 ```
-
-![kubectl get nodes verify](/images/kubectl-get-nodes-verify.png)
 
 You should see the provider VM node appear.
 
