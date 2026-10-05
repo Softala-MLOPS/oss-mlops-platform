@@ -3,6 +3,9 @@
 Related:  
 [multi-cloud-setup.md](./multi-cloud-setup.md) (manual reference)  
 [verda-instance-setup.md](./verda-instance-setup.md)  
+  
+The script:  
+[multicloud-setup.sh](../tools/multicloud-setup.sh)
 
 ## Goal
 
