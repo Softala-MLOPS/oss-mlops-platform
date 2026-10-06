@@ -3,16 +3,16 @@
 # --- Monitor Verda activity ---
 # Checks for Running or Pending pods in provider cluster "cluster-b".
 # When TIMEOUT_MINUTES is passed, executes decoupling script "liqo-cleanup.sh" from DECOUPLE_SCRIPT.
-# If provided command is used to run the script, logs will be saved in /var/log/verda-monitor.log
+# If provided command is used to run the script, logs will be saved to ./verda-monitor.log
 #
 # This script should be ran last in the instance creation script.
 #
 # --- How to run (consumer) ---
-# nohup ./monitor-verda-activity.sh "$USER_TIMEOUT_MIN" > /var/log/verda-monitor.log 2>&1 &
+# nohup ./monitor-verda-activity.sh "$USER_TIMEOUT_MIN" > ./verda-monitor.log 2>&1 &
 # "$USER_TIMEOUT_MIN" is the amount of max inactivity before shutdown. If no value is provided, default is used.
 #
 # Example (15 minute timeout):
-# nohup ./monitor-verda-activity.sh 15 > /var/log/verda-monitor.log 2>&1 &
+# nohup ./monitor-verda-activity.sh 15 > ./verda-monitor.log 2>&1 &
 #
 # --- Manual teardown ---
 # Was provider cluster torn down before timer expired? Run:
@@ -37,7 +37,7 @@ while true; do
   if [ -n "$ACTIVE_PODS" ]; then
     # Reset timer if active workloads exist
     if [ "$IDLE_START" -ne 0 ]; then
-      echo "[$(date)]: Active pod detected ($ACTIVE_PODS). Resetting timer."
+      echo "[$(date)]: Active pod detected ($ACTIVE_PODS). Timer reset."
       IDLE_START=0
     fi
   else
