@@ -35,6 +35,26 @@ log() { echo "[startup] $(date '+%H:%M:%S') $*"; }
 
 export HOME="${HOME:-/root}"
 
+# apt-get wrapper: on a fresh VM, cloud-init/unattended-upgrades hold the apt
+# lock during first boot and apt-get fails with exit 100. Wait for cloud-init,
+# then retry apt-get while the lock is busy.
+apt_get() {
+    for _ in $(seq 1 30); do
+        if apt-get -o DPkg::Lock::Timeout=300 "$@"; then
+            return 0
+        fi
+        log "apt-get $* failed (busy apt lock?), retrying in 10s..."
+        sleep 10
+    done
+    log "ERROR: apt-get $* failed after many attempts"
+    return 1
+}
+
+if command -v cloud-init >/dev/null 2>&1; then
+    log "Waiting for cloud-init (first-boot background setup)..."
+    cloud-init status --wait >/dev/null 2>&1 || true
+fi
+
 # Skip if already ran
 if [ -f "$MARKER" ]; then
     log "Setup already completed. Delete $MARKER to re-run."
@@ -44,8 +64,8 @@ fi
 # ===== 1. System Dependencies =====
 log "Installing system dependencies..."
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -y
-apt-get install -y --no-install-recommends \
+apt_get update -y
+apt_get install -y --no-install-recommends \
     curl ca-certificates gnupg lsb-release jq iproute2 \
     iptables iputils-ping conntrack socat python3
 
@@ -69,8 +89,8 @@ if [ "$ENABLE_NVIDIA_TOOLKIT" = "true" ]; then
         curl -fsSL "https://nvidia.github.io/libnvidia-container/stable/deb/${dist}/nvidia-container-toolkit.list" \
             | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#' \
             | tee /etc/apt/sources.list.d/nvidia-container-toolkit.list > /dev/null
-        apt-get update -y
-        apt-get install -y nvidia-container-toolkit
+        apt_get update -y
+        apt_get install -y nvidia-container-toolkit
     else
         log "NVIDIA toolkit already installed."
     fi

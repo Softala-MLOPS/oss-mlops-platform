@@ -8,25 +8,48 @@ set -euo pipefail
 # Gets rid of offloaded namespaces, the stale nonce secret, the tenant
 # namespace, the ForeignCluster CR and the virtual node.
 #
-# Run from the consumer cluster (cPouta / kind-mlops-platform). No arguments.
+# Run from the consumer cluster (cPouta / kind-mlops-platform).
 # Provider kubeconfig: searched in ~, ~/.kube, the current directory and the
 # workspace root. Locating the kubeconfig is needed for checking peering state
 # and unpeering. Specify a path with REMOTE_KUBECONFIG=path
+#
+# Usage:
+#   liqo-cleanup.sh                 unpeer only
+#   liqo-cleanup.sh --shutdown-vm   also power off the Verda VM (kept billing!)
+#   liqo-cleanup.sh --delete-vm     also DELETE the Verda VM + volumes (stops billing)
+#
+# The VM flags use the Verda CLI ("verda") and Verda Cloud API credentials.
 # ===========================
 
 REMOTE_ID="cluster-b"
 TENANT_NS="liqo-tenant-${REMOTE_ID}"
 REMOTE_KUBECONFIG="${REMOTE_KUBECONFIG:-}"
 
-TOTAL_STEPS=6
-STEP=0
-
 log()  { echo "[$(date '+%H:%M:%S')] $*"; }
 note() { printf '> %s\n' "$*"; }
 die()  { echo "ERROR: $*" >&2; exit 1; }
 step() { STEP=$((STEP + 1)); log "($STEP/$TOTAL_STEPS) $*"; }
 
-[[ $# -eq 0 ]] || die "usage: $0 (takes no arguments)"
+# Arguments: none, or one of --shutdown-vm / --delete-vm (tear the provider VM
+# down through the Verda API after the cleanup). --delete-vm is the only flag
+# that stops Verda billing; --shutdown-vm just powers the instance off.
+VM_SHUTDOWN=false
+VM_DELETE=false
+if (( $# > 0 )); then
+    for arg in "$@"; do
+        case "$arg" in
+            --shutdown-vm) VM_SHUTDOWN=true ;;
+            --delete-vm)   VM_DELETE=true ;;
+            *) die "unknown argument '${arg}' (usage: $0 [--shutdown-vm|--delete-vm])" ;;
+        esac
+    done
+fi
+$VM_SHUTDOWN && $VM_DELETE && die "--shutdown-vm and --delete-vm are mutually exclusive"
+
+TOTAL_STEPS=6
+{ $VM_SHUTDOWN || $VM_DELETE; } && TOTAL_STEPS=7
+
+STEP=0
 
 # Namespaces currently offloaded to a remote cluster (CRs and/or labels).
 get_offloaded_ns() {
@@ -41,14 +64,14 @@ get_offloaded_ns() {
 # Delete a resource; if finalizers block deletion (controllers cannot reach
 # a dead remote cluster), strip them and retry. Failures are only reported.
 delete_force() {
-    local resource=$1 namespace=$2 name=$3 i
+    local resource=$1 namespace=$2 name=$3
     local -a args=()
     [[ -n "$namespace" ]] && args=(-n "$namespace")
 
     kubectl delete "$resource" ${args[@]+"${args[@]}"} "$name" \
         --ignore-not-found --wait=false >/dev/null 2>&1 || true
 
-    for i in 1 2 3 4 5 6; do
+    for _ in 1 2 3 4 5 6; do
         kubectl get "$resource" ${args[@]+"${args[@]}"} "$name" >/dev/null 2>&1 || return 0
         sleep 5
     done
@@ -56,7 +79,7 @@ delete_force() {
     kubectl patch "$resource" ${args[@]+"${args[@]}"} "$name" --type=merge \
         -p '{"metadata":{"finalizers":[]}}' >/dev/null 2>&1 || true
 
-    for i in 1 2 3 4 5 6; do
+    for _ in 1 2 3 4 5 6; do
         kubectl get "$resource" ${args[@]+"${args[@]}"} "$name" >/dev/null 2>&1 || return 0
         sleep 5
     done
@@ -67,13 +90,13 @@ delete_force() {
 
 # Delete a namespace; strips finalizers from its contents if deletion stalls.
 delete_namespace() {
-    local ns=$1 i res name
+    local ns=$1 res name
     kubectl get ns "$ns" >/dev/null 2>&1 || { note "namespace $ns not present"; return 0; }
 
     note "deleting namespace $ns"
     kubectl delete ns "$ns" --ignore-not-found --wait=false >/dev/null 2>&1 || true
 
-    for i in $(seq 1 12); do
+    for _ in $(seq 1 12); do
         kubectl get ns "$ns" >/dev/null 2>&1 || { note "namespace $ns deleted"; return 0; }
         sleep 5
     done
@@ -93,7 +116,7 @@ delete_namespace() {
         | jq '.spec.finalizers = []' \
         | kubectl replace --raw "/api/v1/namespaces/$ns/finalize" -f - >/dev/null 2>&1 || true
 
-    for i in 1 2 3 4 5 6; do
+    for _ in 1 2 3 4 5 6; do
         kubectl get ns "$ns" >/dev/null 2>&1 || { note "namespace $ns deleted"; return 0; }
         sleep 5
     done
@@ -132,6 +155,50 @@ sweep_offloaded_namespaces() {
         done
         kubectl label ns "$ns" liqo.io/scheduling-enabled- --overwrite >/dev/null 2>&1 || true
     done
+}
+
+# Optional Verda VM teardown (--shutdown-vm / --delete-vm), run after the
+# Liqo state has been cleaned up. Uses the Verda CLI + Verda Cloud API
+# credentials (VERDA_CLIENT_ID/VERDA_CLIENT_SECRET or ~/.verda/credentials).
+teardown_provider_vm() {
+    step "provider VM teardown (Verda)"
+    if ! VERDA_BIN="$(command -v verda 2>/dev/null)"; then
+        [[ -x "${HOME}/.local/bin/verda" ]] \
+            || die "the Verda CLI is required (install it, e.g. with multicloud-setup.sh, then re-run)"
+        VERDA_BIN="${HOME}/.local/bin/verda"
+        export PATH="${HOME}/.local/bin:${PATH}"
+    fi
+    if [[ -z "${VERDA_CLIENT_ID:-}" || -z "${VERDA_CLIENT_SECRET:-}" ]] \
+            && [[ ! -f "${VERDA_SHARED_CREDENTIALS_FILE:-${HOME}/.verda/credentials}" ]]; then
+        die "no Verda Cloud API credentials (run '${VERDA_BIN} auth login' or export VERDA_CLIENT_ID/VERDA_CLIENT_SECRET)"
+    fi
+
+    local listing id status vm_hostname="${VM_HOSTNAME:-$REMOTE_ID}"
+    listing="$("$VERDA_BIN" --agent -o json vm list)" \
+        || die "cannot list Verda instances (check credentials)"
+    id="$(jq -r --arg h "$vm_hostname" '[.[] | select(.hostname == $h) | .id][0] // empty' <<<"$listing")"
+    if [[ -z "$id" ]]; then
+        note "no Verda instance named '${vm_hostname}' - nothing to tear down"
+        return 0
+    fi
+    status="$("$VERDA_BIN" --agent -o json vm describe "$id" | jq -r '.status // empty' 2>/dev/null || true)"
+
+    if $VM_DELETE; then
+        note "deleting instance ${vm_hostname} (${id}) including its volumes - billing stops once deletion completes"
+        "$VERDA_BIN" --agent vm delete "$id" --yes --with-volumes \
+            || die "could not delete instance ${id} (see output)"
+        rm -f "${HOME}/.ssh/multicloud-setup-known_hosts"
+        note "the old provider kubeconfig on disk (e.g. ${HOME}/cluster-b.yaml) is stale now"
+    else
+        if [[ "$status" == "offline" ]]; then
+            note "instance ${vm_hostname} (${id}) is already powered off"
+        else
+            note "powering off instance ${vm_hostname} (${id})"
+            "$VERDA_BIN" --agent vm action --id "$id" --action shutdown --yes \
+                || die "could not shutdown instance ${id} (see output)"
+            note "WARNING: the instance keeps billing until it is deleted (use --delete-vm)"
+        fi
+    fi
 }
 
 echo "=== running the peering cleanup script! ==="
@@ -213,6 +280,11 @@ if [[ "$vtype" == "virtual-node" ]]; then
     note "virtual node $REMOTE_ID removed"
 else
     note "no virtual node named $REMOTE_ID"
+fi
+
+# (7/7) optional Verda VM teardown
+if $VM_DELETE || $VM_SHUTDOWN; then
+    teardown_provider_vm
 fi
 
 # verification

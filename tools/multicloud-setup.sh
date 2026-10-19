@@ -5,25 +5,54 @@ set -euo pipefail
 # Easy multi-cloud setup. Run from the consumer (cPouta / OSS-MLOps Platform).
 # Replaces the manual steps in docs/multi-cloud-setup.md (sections 3-6):
 #
-#   1. Runs cluster-setup-verda.sh over SSH (skipped if already done)
-#   2. Pulls the provider kubeconfig (SSH)
-#   3. Installs liqoctl + Liqo on the consumer (pod/service CIDRs auto-detected)
-#   4. Peers the clusters
-#   5. Offloads kubeflow + mlflow (istio-system with --with-inference)
-#   6. With --gpu: advertises the provider GPU through Liqo (NOT TESTED)
+#   1. Provider VM: connected to if a public IP is given; otherwise provisioned
+#      through the Verda API (CLI installed, SSH key registered automatically)
+#   2. Runs cluster-setup-verda.sh over SSH (skipped if already done)
+#   3. Pulls the provider kubeconfig (SSH)
+#   4. Installs liqoctl + Liqo on the consumer (pod/service CIDRs auto-detected)
+#   5. Peers the clusters (a stale NotReady virtual node is cleaned up first)
+#   6. Offloads kubeflow + mlflow (istio-system with --with-inference)
+#   7. With --gpu: advertises the provider GPU through Liqo (NOT TESTED)
 #
 # Every step is skipped when already done, so it is safe to re-run
 # after a failure, a VM recreation or a reboot.
 #
 # Usage:
-#   ./multicloud-setup.sh <verda-public-ip> [--gpu] [--with-inference]
+#   ./multicloud-setup.sh [verda-public-ip] [--gpu] [--with-inference]
+#                         [--location CODE] [--instance-type SLUG] [--os SLUG]
+#                         [--hostname NAME] [--spot]
+#
+#   With a public IP:  connect to that existing VM (it must accept
+#                      `ssh root@<ip>` with your consumer SSH key).
+#   Without:           provision the VM through the Verda API instead.
+#
+# Provision mode needs Verda Cloud API credentials - create them once at
+# https://console.verda.com > Credentials > Cloud API credentials > + Create
+# (https://docs.verda.com/welcome-to-verda/api-credentials/), then either run
+# `verda auth login` or export VERDA_CLIENT_ID / VERDA_CLIENT_SECRET.
+# Billing starts when the instance is created; re-runs reuse the instance.
 #
 #   --gpu             provider has a GPU (installs the NVIDIA toolkit, patches Liqo)
 #   --with-inference  also offload istio-system (needed by the KServe inference step)
+#   --location CODE   Verda location (default: first one with the type in stock)
+#   --instance-type   Verda instance type (default: cheapest on-demand type with
+#                     >= 4 vCPU / >= 16 GB; GPU types with --gpu; exact size first)
+#   --os SLUG         OS image slug (default: Ubuntu 24.04 + newest CUDA,
+#                     without Jupyter/PyTorch extras; see 'verda images')
+#   --hostname NAME   instance hostname (default: cluster-b; reused on re-runs)
+#   --spot            spot instance instead of on-demand (evictable)
 #
-# Make sure to add the SSH public key of the cPouta VM during Verda VM creation.
+# Provisioning is fully non-interactive: the instance is created through the
+# 'verda' CLI (installed automatically to ~/.local/bin) as Ubuntu 24.04 with a
+# 50 GB OS volume, matching docs/verda-instance-setup.md. The consumer's SSH
+# public key is registered on Verda automatically.
+#
+# Want a type of VM? Pass the flags above, or edit the "what to provision"
+# block in the configuration below.
 #
 # Disconnect with: tools/liqo-cleanup.sh
+#   add --delete-vm to delete the provider VM (stops Verda billing), or
+#   --shutdown-vm to just power it off (the instance keeps billing)
 # ===========================
 
 # Adjust the following to change cluster IDs, versions, timeouts etc.
@@ -39,13 +68,34 @@ GPU_COUNT=1
 BOOTSTRAP_TIMEOUT=1200                     # seconds to wait for the provider setup
 PEER_TIMEOUT=300                           # seconds to wait for the virtual node
 
+# ===== what to provision (edit here, or override with the flags above) =====
+# Empty/false values resolve automatically (see resolve_provider_specs and
+# resolve_image); the instance is looked up by PROVIDER_HOSTNAME on re-runs.
+PROVIDER_HOSTNAME="cluster-b"   # --hostname: instance hostname (reused on re-runs)
+INSTANCE_TYPE=""                # --instance-type: empty = cheapest with CPU_COUNT/MEM_GB
+LOCATION_CODE=""                # --location: empty = first location with stock
+IMAGE_SLUG=""                   # --os: empty = Ubuntu 24.04 + newest CUDA
+OS_VOLUME_SIZE=50               # OS volume size in GiB
+SPOT=false                      # --spot: spot instance (evictable)
+CPU_COUNT=4                     # minimum vCPUs when INSTANCE_TYPE is empty
+MEM_GB=16                       # minimum RAM (GiB) when INSTANCE_TYPE is empty
+SSH_PUBLIC_KEY_FILE=""          # empty = first key in ~/.ssh to register on Verda
+VM_READY_WAIT=1200              # seconds until a created/started instance is running
+PROVIDER_SSH_WAIT=900           # seconds until SSH answers on a freshly provisioned VM
+VERDA_BIN=""                    # resolved by ensure_verda_cli
+NEW_PROVIDER=0                  # 1 when this run created the instance
+PROVIDED_VM=""                  # Verda instance id in use
+SSH_OPTS=()
+RUN_TYPE="" RUN_LOCATION="" RUN_PRICE=""
+
 # Provider-side paths (written by the remote bootstrap)
 REMOTE_SCRIPT="/tmp/cluster-setup-verda.sh"
 REMOTE_LOG="/tmp/cluster-setup-verda.log"
 REMOTE_EXIT="/tmp/cluster-setup-verda.exit"
 MARKER="/var/lib/verda-liqo-start.done"
 
-# ===== arguments =====
+# ===== helpers =====
+
 usage() {
     sed -n '/^# ===== multicloud-setup.sh =====$/,/^# =\{10,\}$/p' "${BASH_SOURCE[0]}" \
         | sed 's/^# \{0,1\}//'
@@ -58,20 +108,8 @@ die() {
 
 GPU=false
 WITH_INFERENCE=false
-case "${1:-}" in
-    "")        usage >&2; exit 1 ;;
-    -h|--help) usage; exit 0 ;;
-    *)         VERDA_HOST="$1"; shift ;;
-esac
-while [[ $# -gt 0 ]]; do
-    case "$1" in
-        --gpu)            GPU=true; shift ;;
-        --with-inference) WITH_INFERENCE=true; shift ;;
-        -h|--help)        usage; exit 0 ;;
-        *)                die "unknown option: $1 (see --help)" ;;
-    esac
-done
-
+PROVISION=false
+VERDA_HOST=""
 STEP=0
 
 log() {
@@ -98,7 +136,299 @@ run_remote() {
     ssh "${SSH_OPTS[@]}" "root@${VERDA_HOST}" "$@"
 }
 
-# ===== helpers =====
+# ===== Verda CLI helpers =====
+
+# Call the Verda CLI in agent mode (no prompts, JSON output, structured
+# errors). Every command used below returns plain JSON arrays/objects in this
+# mode. --timeout: some API calls (instance create) exceed the 30s default.
+verda() {
+    "$VERDA_BIN" --agent -o json --timeout 120s "$@"
+}
+
+# Install the Verda CLI into ~/.local/bin if it is not on the PATH.
+ensure_verda_cli() {
+    # PATH-only lookup: command -v would find the verda() shell function
+    # defined in this script (recursion).
+    if VERDA_BIN="$(type -aP verda 2>/dev/null | head -n1)" && [[ -n "$VERDA_BIN" ]]; then
+        return 0
+    fi
+    local bin_dir="${HOME}/.local/bin" installer
+    log "installing the Verda CLI to ${bin_dir} ..."
+    mkdir -p "$bin_dir"
+    installer="$(mktemp)"
+    curl --fail -sSL \
+        "https://raw.githubusercontent.com/verda-cloud/verda-cli/main/scripts/install.sh" \
+        -o "$installer" \
+        || { rm -f "$installer"; die "cannot download the Verda CLI installer (check network access)"; }
+    VERDA_INSTALL_DIR="$bin_dir" bash "$installer" \
+        || { rm -f "$installer"; die "Verda CLI installation failed (see the output above)"; }
+    rm -f "$installer"
+    [[ -x "$bin_dir/verda" ]] || die "Verda CLI was not installed to $bin_dir/verda"
+    case ":${PATH}:" in *":${bin_dir}:"*) ;; *) export PATH="${bin_dir}:${PATH}" ;; esac
+    VERDA_BIN="$bin_dir/verda"
+}
+
+# Fail with actionable instructions if no Verda API credentials resolve.
+require_verda_credentials() {
+    [[ -n "${VERDA_CLIENT_ID:-}" && -n "${VERDA_CLIENT_SECRET:-}" ]] && return 0
+    [[ -f "${VERDA_SHARED_CREDENTIALS_FILE:-${HOME}/.verda/credentials}" ]] && return 0
+    die "no Verda Cloud API credentials (provisioning needs them):
+  create once at https://console.verda.com > Credentials > Cloud API credentials
+  then run:    ${VERDA_BIN} auth login
+  or export:   VERDA_CLIENT_ID=<id> VERDA_CLIENT_SECRET=<secret>"
+}
+
+# Register our SSH public key on Verda (idempotent) and print the key id.
+register_consumer_ssh_key() {
+    local pub_file="${SSH_PUBLIC_KEY_FILE}" key_body keys key_id name candidate
+    [[ -n "$pub_file" ]] || {
+        for candidate in "${HOME}/.ssh/id_ed25519.pub" "${HOME}/.ssh/id_ecdsa.pub" \
+                         "${HOME}/.ssh/id_rsa.pub"; do
+            [[ -s "$candidate" ]] && { pub_file="$candidate"; break; }
+        done
+    }
+    [[ -n "$pub_file" && -r "$pub_file" ]] \
+        || die "no SSH public key found in \$HOME/.ssh (set SSH_PUBLIC_KEY_FILE) - generate one with: ssh-keygen"
+    key_body="$(tr -d '\r\n' < "$pub_file")"
+    [[ "$key_body" =~ ^(ssh-|ecdsa-|sk-)[A-Za-z0-9@+/_-]+\ + ]] \
+        || die "${pub_file} does not look like a public SSH key"
+
+    keys="$(verda ssh-key list)" || die "cannot list Verda SSH keys (check credentials)"
+    key_id="$(jq -r --arg key "$key_body" '[.[] | select((.key // "") == $key) | .id][0] // empty' <<<"$keys")"
+    if [[ -n "$key_id" ]]; then
+        note "SSH key already registered on Verda (${key_id})" >&2
+        printf '%s' "$key_id"
+        return 0
+    fi
+
+    name="multicloud-setup"
+    jq -e --arg n "$name" 'any(.[]?; (.name // "") == $n)' <<<"$keys" >/dev/null \
+        && name="${name}-$(date +%Y%m%d-%H%M%S)"
+    note "registering the consumer SSH public key on Verda as ${name}" >&2
+    verda ssh-key add --name "$name" --public-key "$key_body" >/dev/null \
+        || die "could not register the SSH key on Verda (see output)"
+    keys="$(verda ssh-key list)" \
+        || die "SSH key registered but the key list could not be read back"
+    key_id="$(jq -r --arg key "$key_body" '[.[] | select((.key // "") == $key) | .id][0] // empty' <<<"$keys")"
+    [[ -n "$key_id" ]] || die "SSH key registered but its id could not be read back"
+    printf '%s' "$key_id"
+}
+
+# Print the instance id with PROVIDER_HOSTNAME hostname (or nothing).
+# Callers MUST use the "if ! id=$(find_provider_instance); then die" pattern:
+# a failed listing has to abort the run, never silently fall through to
+# creating a second instance.
+find_provider_instance() {
+    local listing
+    listing="$(verda vm list)" || die "cannot list Verda instances (check credentials: ${VERDA_BIN} auth show)"
+    jq -r --arg h "$PROVIDER_HOSTNAME" '[.[] | select(.hostname == $h) | .id][0] // empty' <<<"$listing"
+}
+
+# Wait until the instance is running and has a public IP; print its JSON.
+# (Informational output goes to stderr so a captured stdout stays pure JSON.)
+# Mirrors the status handling of 'verda vm ... --wait': only error/notfound/
+# no_capacity/discontinued/deleting are terminal failures; every other status
+# (new, ordered, provisioning, validating, pending, offline, ...) is transient
+# and keeps polling.
+wait_instance_ready() {
+    local id=$1 timeout=$2 elapsed=0 json="" status="" ip=""
+    log "waiting for the instance to become running (timeout ${timeout}s)..." >&2
+    while (( elapsed < timeout )); do
+        if json="$(verda vm describe "$id" 2>/dev/null)"; then
+            status="$(jq -r '.status // empty' <<<"$json")"
+            ip="$(jq -r '.ip // empty' <<<"$json")"
+            if [[ "$status" == "running" && -n "$ip" ]]; then
+                note "instance ${id} is running at ${ip}" >&2
+                cat <<<"$json"
+                return 0
+            fi
+            case "$status" in
+                error|notfound|no_capacity|discontinued|deleting)
+                    echo "$json" >&2
+                    die "instance ${id} entered state '${status}' - inspect it in the Verda console, or re-run with --instance-type / --location" ;;
+            esac
+        fi
+        sleep 10
+        elapsed=$((elapsed + 10))
+    done
+    [[ -n "$json" ]] && echo "$json" >&2
+    die "instance ${id} is not running with a public IP after ${timeout}s (status: ${status:-unknown})"
+}
+
+# Resolve PROVIDER_KIND and RUN_TYPE / RUN_LOCATION / RUN_PRICE.
+# With overrides given, use them as-is; otherwise pick the cheapest in-stock
+# type that meets CPU_COUNT / MEM_GB (GPU types with --gpu), in the requested
+# or first available location.
+resolve_provider_specs() {
+    if $GPU; then PROVIDER_KIND="gpu"; else PROVIDER_KIND="cpu"; fi
+    if [[ -n "$INSTANCE_TYPE" ]]; then
+        RUN_TYPE="$INSTANCE_TYPE"
+        RUN_PRICE=""
+        if [[ -n "$LOCATION_CODE" ]]; then
+            RUN_LOCATION="$LOCATION_CODE"
+            note "instance type: ${RUN_TYPE} at ${RUN_LOCATION} (as requested)" >&2
+            return 0
+        fi
+        RUN_LOCATION="$(verda availability | jq -r --arg t "$RUN_TYPE" \
+            '[.[] | select((.instance_types // []) | index($t)) | .location_code][0] // empty')" \
+            || die "cannot list Verda availability (check credentials)"
+        [[ -n "$RUN_LOCATION" ]] \
+            || die "instance type ${RUN_TYPE} is not in stock anywhere (see: ${VERDA_BIN} availability -o json)"
+        note "instance type: ${RUN_TYPE} at ${RUN_LOCATION} (as requested)" >&2
+        return 0
+    fi
+
+    log "finding an instance type (>= ${CPU_COUNT} vCPU / ${MEM_GB} GB)..." >&2
+    local types stock pick
+    types="$(verda instance-types "$($GPU && echo --gpu || echo --cpu)")" \
+        || die "cannot list Verda instance types (check credentials)"
+    stock="$(verda availability)" || die "cannot list Verda availability (check credentials)"
+    # Both docs are piped via stdin (jq -s slurps them): the catalog is too big
+    # for jq's --argjson command line (E2BIG).
+    pick="$({ printf '%s\n' "$types"; printf '%s\n' "$stock"; } | jq -rs \
+        --arg want_loc "$LOCATION_CODE" \
+        --argjson min_cpu "$CPU_COUNT" --argjson min_mem "$MEM_GB" \
+        --argjson want_gpu "$($GPU && echo 1 || echo 0)" \
+        --argjson want_spot "$($SPOT && echo 1 || echo 0)" '
+        . as [$raw_types, $raw_stock]
+        | [ $raw_types[]
+            | {type:  .instance_type,
+               cpu:   (.cpu.number_of_cores // 0),
+               mem:   (.memory.size_in_gigabytes // 0),
+               gpu:   (.gpu.number_of_gpus // 0),
+               price: (if $want_spot == 1
+                       then ((.spot_price // .price_per_hour) // 0)
+                       else (.price_per_hour // 0) end)}
+            | select((if $want_gpu == 1 then .gpu > 0 else .gpu == 0 end)
+                     and .cpu >= $min_cpu and .mem >= $min_mem) ] as $types
+        | [ $raw_stock[] | .location_code as $l | (.instance_types // [])[]?
+            | {type: ., location: $l} ] as $stock
+        | [ $types[] as $t | $stock[] | select(.type == $t.type)
+            | select($want_loc == "" or .location == $want_loc)
+            | $t * {location: .location} ]
+        | sort_by([.price, .location])          # cheapest first
+        | first
+        | if . == null then empty else [ .type, .location, .price ] | @tsv end')"
+    if [[ -z "$pick" ]]; then
+        die "no in-stock Verda instance type matches cpu>=${CPU_COUNT}, mem>=${MEM_GB}
+  catalog:     ${VERDA_BIN} instance-types $(if $GPU; then echo --gpu; else echo --cpu; fi) -o json
+  in stock at: ${VERDA_BIN} availability -o json
+  or pass --instance-type and/or --location explicitly"
+    fi
+    IFS=$'\t' read -r RUN_TYPE RUN_LOCATION RUN_PRICE <<<"$pick"
+    note "instance type: ${RUN_TYPE} at ${RUN_LOCATION} (${RUN_PRICE}/h)" >&2
+}
+
+# Resolve the OS image slug for 'verda vm create --os'. Default: Ubuntu 24.04
+# with the newest CUDA version, without Jupyter/PyTorch extras (the default
+# image in the Verda console, see docs/verda-instance-setup.md).
+# The catalog names images by display name and slug (e.g. name "Ubuntu50GiB",
+# slug "ubuntu.cuda.13.4.open", details ["Ubuntu 24.04", "CUDA 13.4 Open"]),
+# so candidates are matched on their combined text. Override with --os.
+resolve_image() {
+    if [[ -n "$IMAGE_SLUG" ]]; then
+        note "image: ${IMAGE_SLUG} (as requested)" >&2
+        printf '%s' "$IMAGE_SLUG"
+        return 0
+    fi
+    local images pick
+    images="$(verda images --type "$RUN_TYPE")" \
+        || die "cannot list Verda images (check credentials)"
+    pick="$(jq -r '
+        def cuda_ver:
+            (capture("cuda[^0-9]*(?<maj>[0-9]+)[.](?<min>[0-9]+)")? // {maj: "0", min: "0"})
+            | ((.maj | tonumber) * 1000 + (.min | tonumber));
+        [ .[] | select(.is_cluster != true)
+          | (((.name // "") + " " + (.image_type // "") + " " + ((.details // []) | join(" ")))
+             | ascii_downcase) as $t
+          | select(($t | test("jupyter|pytorch|tensorflow|conda")) | not)
+          | select($t | contains("ubuntu"))
+          | {slug: .image_type,
+             rank: [if ($t | contains("24.04")) then 0 else 1 end,
+                    (0 - ($t | cuda_ver))]} ]
+        | sort_by(.rank)
+        | first | .slug // empty' <<<"$images")"
+    if [[ -z "$pick" ]]; then
+        die "no plain Ubuntu image found for ${RUN_TYPE} - list the options with
+  ${VERDA_BIN} images --type ${RUN_TYPE} -o json
+  and pass one explicitly with --os SLUG"
+    fi
+    note "image: ${pick}" >&2
+    printf '%s' "$pick"
+}
+
+# Create (or reuse) the provider VM. Sets PROVIDED_VM / NEW_PROVIDER / VERDA_HOST.
+provision_provider() {
+    step "provider VM (Verda)"
+    ensure_verda_cli
+    require_verda_credentials
+
+    local key_id json status out
+    key_id="$(register_consumer_ssh_key)"
+
+    # Look the instance up by hostname first. The lookup failure path is
+    # checked here in the main shell on purpose: if the listing failed we must
+    # abort, never fall through to creating a second (billed) instance.
+    if ! PROVIDED_VM="$(find_provider_instance)"; then
+        die "could not look up the provider instance on Verda (see above)"
+    fi
+
+    if [[ -n "$PROVIDED_VM" ]]; then
+        note "reusing Verda instance ${PROVIDER_HOSTNAME} (${PROVIDED_VM})"
+        status="$(verda vm describe "$PROVIDED_VM" | jq -r '.status // empty')" \
+            || die "cannot describe instance ${PROVIDED_VM}"
+        if [[ "$status" == "offline" ]]; then
+            note "instance is offline, starting it"
+            verda vm action --id "$PROVIDED_VM" --action start --yes >/dev/null \
+                || die "could not start instance ${PROVIDED_VM} (see output)"
+        fi
+        json="$(wait_instance_ready "$PROVIDED_VM" "$VM_READY_WAIT")"
+    else
+        NEW_PROVIDER=1
+        resolve_provider_specs
+        local image
+        image="$(resolve_image)"
+
+        local spot_note=""
+        if $SPOT; then spot_note=", spot"; fi
+        log "creating a ${PROVIDER_KIND} VM: ${RUN_TYPE} at ${RUN_LOCATION}${spot_note} (image ${image}, ${OS_VOLUME_SIZE} GB OS volume)"
+        # Fully non-interactive: every wizard question is answered by a flag,
+        # so no prompt runs and no confirmation is asked. ('verda vm create'
+        # has no --yes flag - adding one makes the command fail.)
+        local -a args=(vm create
+            --kind "$PROVIDER_KIND" --instance-type "$RUN_TYPE" --location "$RUN_LOCATION"
+            --os "$image" --os-volume-size "$OS_VOLUME_SIZE"
+            --hostname "$PROVIDER_HOSTNAME" --ssh-key "$key_id")
+        if $SPOT; then args+=(--is-spot); fi
+        if out="$(verda "${args[@]}")"; then
+            PROVIDED_VM="$(jq -r '.id // empty' <<<"$out" || true)"
+        fi
+        # The instance may exist even if the CLI call or the JSON parsing
+        # failed: look it up by hostname before giving up (create is never run
+        # twice in one run).
+        if [[ -z "$PROVIDED_VM" ]]; then
+            [[ -n "${out:-}" ]] && echo "$out" >&2
+            PROVIDED_VM="$(verda vm list 2>/dev/null | jq -r --arg h "$PROVIDER_HOSTNAME" \
+                '[.[] | select(.hostname == $h) | .id][0] // empty' || true)"
+            [[ -n "$PROVIDED_VM" ]] \
+                && note "the create call failed but the instance exists on Verda (created server-side) - continuing with it"
+        fi
+        [[ "$PROVIDED_VM" =~ ^[A-Za-z0-9_-]+$ ]] \
+            || die "instance creation failed (see output above; try --instance-type / --location)"
+        note "instance created: ${PROVIDED_VM}"
+        json="$(wait_instance_ready "$PROVIDED_VM" "$VM_READY_WAIT")"
+        # A recreated host key breaks accept-new SSH; the file is script-owned.
+        rm -f "${HOME}/.ssh/multicloud-setup-known_hosts"
+    fi
+
+    VERDA_HOST="$(jq -r '.ip // empty' <<<"$json")"
+    [[ -n "$VERDA_HOST" ]] || die "instance ${PROVIDED_VM} has no public IP"
+    if [[ "$NEW_PROVIDER" == 1 ]]; then
+        note "the VM bills while it exists; delete it later with: ${SCRIPT_DIR}/liqo-cleanup.sh --delete-vm (or: ${VERDA_BIN} vm delete ${PROVIDED_VM} --yes --with-volumes)"
+    fi
+}
+
+# ===== consumer helpers =====
 
 # Consumer pod CIDR (first node), e.g. 10.244.0.0/24 on kind.
 detect_pod_cidr() {
@@ -140,10 +470,10 @@ wait_for_virtual_node() {
     while (( elapsed < PEER_TIMEOUT )); do
         ready=$(kubectl get node "$CLUSTER_ID" 2>/dev/null \
             -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' || true)
-        if [[ "$ready" == "True" ]]; then
+        [[ "$ready" == "True" ]] && {
             log "virtual node $CLUSTER_ID is Ready"
             return 0
-        fi
+        }
         sleep 5
         elapsed=$((elapsed + 5))
     done
@@ -160,13 +490,68 @@ offload_namespace() {
     liqoctl offload namespace "$ns" "$@"
 }
 
-# ===== (1) preflight =====
+# A replaced/dead provider VM leaves a NotReady Liqo virtual node behind; the
+# peering step would then skip ("already present") and never connect to the
+# new one. Such stale state is removed with liqo-cleanup.sh before peering.
+clear_stale_provider_state() {
+    kubectl get node "$CLUSTER_ID" >/dev/null 2>&1 || return 0
+    if [[ "$(kubectl get node "$CLUSTER_ID" \
+            -o jsonpath='{.metadata.labels.liqo\.io/type}' 2>/dev/null)" != "virtual-node" ]]; then
+        return 0
+    fi
+    local ready
+    ready="$(kubectl get node "$CLUSTER_ID" \
+        -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)"
+    [[ "$ready" == "True" ]] && return 0
+    log "virtual node $CLUSTER_ID is stale (Ready=${ready:-unknown}) - cleaning old peering state"
+    [[ -x "${SCRIPT_DIR}/liqo-cleanup.sh" ]] \
+        || die "stale Liqo state detected but ${SCRIPT_DIR}/liqo-cleanup.sh is missing"
+    "${SCRIPT_DIR}/liqo-cleanup.sh"
+    kubectl get node "$CLUSTER_ID" >/dev/null 2>&1 \
+        && die "virtual node $CLUSTER_ID still present after cleanup - inspect it manually"
+    note "stale peering state removed"
+}
+
+# ===== arguments =====
+PROVISION_OPTS=false
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        "")                    shift ;;
+        -h|--help)             usage; exit 0 ;;
+        --location)            LOCATION_CODE="$2"; PROVISION_OPTS=true; shift 2 ;;
+        --instance-type)       INSTANCE_TYPE="$2"; PROVISION_OPTS=true; shift 2 ;;
+        --os)                  IMAGE_SLUG="$2"; PROVISION_OPTS=true; shift 2 ;;
+        --hostname)            PROVIDER_HOSTNAME="$2"; PROVISION_OPTS=true; shift 2 ;;
+        --spot)                SPOT=true; PROVISION_OPTS=true; shift ;;
+        --gpu)                 GPU=true; shift ;;
+        --with-inference)      WITH_INFERENCE=true; shift ;;
+        -*)                    die "unknown option: $1 (see --help)" ;;
+        *)
+            [[ -z "$VERDA_HOST" ]] \
+                || die "unexpected argument: $1 (only one verda-public-ip is allowed)"
+            VERDA_HOST="$1"; shift
+            ;;
+    esac
+done
+if [[ -n "$VERDA_HOST" ]] && $PROVISION_OPTS; then
+    die "--location/--instance-type/--os/--hostname/--spot only apply when the script provisions the VM (no public IP given)"
+fi
+
+# ===== (1) preflight (consumer; before anything that creates billing) =====
 step "checking prerequisites (consumer)"
 for cmd in kubectl ssh curl; do
     command -v "$cmd" >/dev/null 2>&1 || die "'$cmd' not found on this machine"
 done
 kubectl get nodes >/dev/null 2>&1 \
     || die "cannot reach the consumer cluster (check KUBECONFIG / current context)"
+
+if [[ -z "$VERDA_HOST" ]]; then
+    PROVISION=true   # no IP given -> provision the VM through the Verda API
+fi
+if $PROVISION; then
+    command -v jq >/dev/null 2>&1 \
+        || die "'jq' is required for provisioning mode (install with: sudo apt install jq)"
+fi
 
 if ! command -v liqoctl >/dev/null 2>&1; then
     step "installing liqoctl ${LIQO_VERSION} (consumer)"
@@ -182,15 +567,34 @@ if ! command -v liqoctl >/dev/null 2>&1; then
     rm -rf "$tmp_dir"
 fi
 
+# ===== (2) provider VM =====
+if $PROVISION; then
+    provision_provider
+elif [[ -n "$VERDA_HOST" ]]; then
+    step "using the existing provider VM at ${VERDA_HOST}"
+fi
+
+# ===== (3) SSH access =====
 step "checking SSH access to the provider (root@${VERDA_HOST})"
 mkdir -p "${HOME}/.ssh"
 SSH_OPTS=(-o ConnectTimeout=10
           -o StrictHostKeyChecking=accept-new
           -o "UserKnownHostsFile=${HOME}/.ssh/multicloud-setup-known_hosts")
-run_remote true >/dev/null 2>&1 \
-    || die "cannot SSH to root@${VERDA_HOST} (check the IP and that your public key is registered on Verda; if the VM was recreated, delete ${HOME}/.ssh/multicloud-setup-known_hosts)"
+if [[ "$NEW_PROVIDER" == 1 ]]; then
+    # Fresh VMs need a while to boot before sshd answers.
+    elapsed=0
+    while ! run_remote true >/dev/null 2>&1; do
+        (( elapsed >= PROVIDER_SSH_WAIT )) \
+            && die "no SSH access to root@${VERDA_HOST} after ${PROVIDER_SSH_WAIT}s (check the Verda console)"
+        sleep 15
+        elapsed=$((elapsed + 15))
+    done
+else
+    run_remote true >/dev/null 2>&1 \
+        || die "cannot SSH to root@${VERDA_HOST} (check the IP and that your public key is registered on Verda; if the VM was recreated, delete ${HOME}/.ssh/multicloud-setup-known_hosts)"
+fi
 
-# ===== (2) provider environment (k3s + Liqo) =====
+# ===== (4) provider environment (k3s + Liqo) =====
 step "setting up the provider VM"
 if run_remote "test -f ${MARKER}" 2>/dev/null; then
     note "provider bootstrap already done (${MARKER})"
@@ -202,7 +606,7 @@ else
     wait_for_provider_bootstrap
 fi
 
-# ===== (3) provider kubeconfig =====
+# ===== (5) provider kubeconfig =====
 step "fetching the provider kubeconfig"
 run_remote "cat /root/cluster-b.yaml" > "$OUT"
 chmod 600 "$OUT"
@@ -211,7 +615,7 @@ kubectl --kubeconfig "$OUT" get nodes >/dev/null 2>&1 \
     || die "cannot reach the provider API with $OUT"
 note "saved to $OUT"
 
-# ===== (4) Liqo on the consumer =====
+# ===== (6) Liqo on the consumer =====
 step "installing Liqo (consumer)"
 if kubectl get ns liqo >/dev/null 2>&1; then
     note "Liqo already installed"
@@ -226,7 +630,8 @@ else
         --pod-cidr "$POD_CIDR" --service-cidr "$SERVICE_CIDR"
 fi
 
-# ===== (5) peering =====
+# ===== (7) peering =====
+clear_stale_provider_state
 step "peering the clusters"
 if kubectl get node "$CLUSTER_ID" >/dev/null 2>&1; then
     note "virtual node $CLUSTER_ID already present, skipping peering"
@@ -238,7 +643,7 @@ else
     wait_for_virtual_node
 fi
 
-# ===== (6) namespace offloading =====
+# ===== (8) namespace offloading =====
 step "offloading namespaces"
 offload_namespace kubeflow --namespace-mapping-strategy EnforceSameName
 offload_namespace mlflow --namespace-mapping-strategy EnforceSameName \
@@ -248,7 +653,7 @@ if $WITH_INFERENCE; then
         --pod-offloading-strategy Local
 fi
 
-# ===== (7) GPU extras =====
+# ===== (9) GPU extras =====
 if $GPU; then
     step "advertising the provider GPU through Liqo"
     # Liqo does not automatically advertise GPUs on the virtual node: patch the
@@ -272,4 +677,7 @@ echo
 note "run the demo pipeline as usual; pods in kubeflow can now schedule onto ${CLUSTER_ID}"
 note "verify peering with: liqoctl info"
 note "disconnect with:     ${SCRIPT_DIR}/liqo-cleanup.sh"
+if [[ "$NEW_PROVIDER" == 1 ]]; then
+    note "the provider VM ${PROVIDED_VM} was provisioned on Verda; when done: ${SCRIPT_DIR}/liqo-cleanup.sh --delete-vm"
+fi
 note "re-run this script any time; completed steps are skipped"

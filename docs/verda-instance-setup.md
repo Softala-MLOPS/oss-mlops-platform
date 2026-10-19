@@ -1,5 +1,10 @@
 # Verda Instance Setup Guide
 
+> **Shortcut:** [multicloud-setup.sh](../tools/multicloud-setup.sh) can create this
+> instance for you through the Verda API (SSH key included) - see
+> [easy-setup-info.md](./easy-setup-info.md). The manual web-console flow
+> below is kept for reference.
+
 1. Go to **Cloud Project > Instances > Create Instance**
 
 2. Choose instance type:
