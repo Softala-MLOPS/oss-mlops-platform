@@ -2,57 +2,31 @@
 set -euo pipefail
 
 # ===== multicloud-setup.sh =====
-# Easy multi-cloud setup. Run from the consumer (cPouta / OSS-MLOps Platform).
-# Replaces the manual steps in docs/multi-cloud-setup.md (sections 3-6):
-#
-#   1. Provider VM: connected to if a public IP is given; otherwise provisioned
-#      through the Verda API (CLI installed, SSH key registered automatically)
-#   2. Runs cluster-setup-verda.sh over SSH (skipped if already done)
-#   3. Pulls the provider kubeconfig (SSH)
-#   4. Installs liqoctl + Liqo on the consumer (pod/service CIDRs auto-detected)
-#   5. Peers the clusters (a stale NotReady virtual node is cleaned up first)
-#   6. Offloads kubeflow + mlflow (istio-system with --with-inference)
-#   7. With --gpu: advertises the provider GPU through Liqo (NOT TESTED)
-#
-# Every step is skipped when already done, so it is safe to re-run
-# after a failure, a VM recreation or a reboot.
+# Easy multi-cloud setup: provisions (or connects to) the Verda provider VM,
+# sets up k3s + Liqo on it and peers it with the consumer cluster, so
+# kubeflow/mlflow workloads can offload to it. Replaces the manual steps in
+# docs/multi-cloud-setup.md; details in docs/easy-setup-info.md.
 #
 # Usage:
-#   ./multicloud-setup.sh [verda-public-ip] [--gpu] [--with-inference]
-#                         [--location CODE] [--instance-type SLUG] [--os SLUG]
-#                         [--hostname NAME] [--spot]
+#   ./multicloud-setup.sh [verda-public-ip] [options]
 #
-#   With a public IP:  connect to that existing VM (it must accept
-#                      `ssh root@<ip>` with your consumer SSH key).
-#   Without:           provision the VM through the Verda API instead.
+#   With a public IP:  connect to that existing VM.
+#   Without:           create the VM through the Verda API - needs Cloud API
+#                      credentials ('verda auth login'); the VM bills from
+#                      creation until deleted; re-runs reuse it.
 #
-# Provision mode needs Verda Cloud API credentials - create them once at
-# https://console.verda.com > Credentials > Cloud API credentials > + Create
-# (https://docs.verda.com/welcome-to-verda/api-credentials/), then either run
-# `verda auth login` or export VERDA_CLIENT_ID / VERDA_CLIENT_SECRET.
-# Billing starts when the instance is created; re-runs reuse the instance.
-#
+# Options (defaults are automatic; values come from 'verda instance-types',
+# 'verda availability' and 'verda images' of the verda CLI):
 #   --gpu             provider has a GPU (installs the NVIDIA toolkit, patches Liqo)
 #   --with-inference  also offload istio-system (needed by the KServe inference step)
 #   --location CODE   Verda location (default: first one with the type in stock)
-#   --instance-type   Verda instance type (default: cheapest on-demand type with
-#                     >= 4 vCPU / >= 16 GB; GPU types with --gpu; exact size first)
-#   --os SLUG         OS image slug (default: Ubuntu 24.04 + newest CUDA,
-#                     without Jupyter/PyTorch extras; see 'verda images')
+#   --instance-type   Verda instance type (default: cheapest >= 4 vCPU / 16 GB)
+#   --os SLUG         OS image (default: Ubuntu 24.04 + newest CUDA)
 #   --hostname NAME   instance hostname (default: cluster-b; reused on re-runs)
 #   --spot            spot instance instead of on-demand (evictable)
 #
-# Provisioning is fully non-interactive: the instance is created through the
-# 'verda' CLI (installed automatically to ~/.local/bin) as Ubuntu 24.04 with a
-# 50 GB OS volume, matching docs/verda-instance-setup.md. The consumer's SSH
-# public key is registered on Verda automatically.
-#
-# Want a type of VM? Pass the flags above, or edit the "what to provision"
-# block in the configuration below.
-#
-# Disconnect with: tools/liqo-cleanup.sh
-#   add --delete-vm to delete the provider VM (stops Verda billing), or
-#   --shutdown-vm to just power it off (the instance keeps billing)
+# Every step is skipped when already done, so it is safe to re-run.
+# Disconnect with tools/liqo-cleanup.sh --delete-vm (the VM bills until deleted).
 # ===========================
 
 # Adjust the following to change cluster IDs, versions, timeouts etc.
