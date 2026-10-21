@@ -8,13 +8,18 @@ The testing environment is a cPouta VM in CSC and a VM in Verda. The consumer cl
 
 ## Documentation
 
+This is the main guide for the simplified setup script that also optionally automates setting up the external VM using the [Verda CLI tool](https://docs.verda.com/cli/).
+
+[Easy Multi-Cloud Setup](docs/easy-setup-info.md)  
+
+The above script bundles together manual steps that were in use previously. A guide for the manual steps are kept for referce, which can be found below. There's also a manual reference for setting up a VM instance from the Verda web-UI.
+
 [Multi-Cloud Setup Guide](docs/multi-cloud-setup.md) (manual setup)  
 [Verda Instance Setup Guide](docs/verda-instance-setup.md) (Verda instance setup)  
-[Easy Multi-Cloud Setup: Info](docs/easy-setup-info.md) (easy setup)  
 
 ## Tools
 
-[cluster-setup-verda.sh](tools/cluster-setup-verda.sh) (Verda cluster setup)  
-[liqo-cleanup.sh](tools/liqo-cleanup.sh) (peering cleanup)  
-[monitor-verda-activity.sh](tools/monitor-verda-activity.sh) (peering activity monitoring)  
 [multicloud-setup.sh](tools/multicloud-setup.sh) (easy Verda cluster + peering setup)  
+[liqo-cleanup.sh](tools/liqo-cleanup.sh) (peering cleanup)  
+[cluster-setup-verda.sh](tools/cluster-setup-verda.sh) (Verda cluster setup)  
+[monitor-verda-activity.sh](tools/monitor-verda-activity.sh) (peering activity monitoring)  
