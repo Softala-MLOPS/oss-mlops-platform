@@ -26,7 +26,7 @@ set -euo pipefail
 # Usage: Run as root on a fresh Ubuntu 24.04 VM on Verda
 # ======================================================
 
-LIQO_VERSION="${LIQO_VERSION:-v1.0.1}"
+LIQO_VERSION="${LIQO_VERSION:-v1.2.0}"
 CLUSTER_ID="${CLUSTER_ID:-cluster-b}"
 ENABLE_NVIDIA_TOOLKIT="${ENABLE_NVIDIA_TOOLKIT:-false}"
 MARKER="/var/lib/verda-liqo-start.done"
@@ -177,7 +177,11 @@ fi
 log "kubeconfig exported to /root/cluster-b.yaml with public IP"
 
 # ===== 8. Install liqoctl =====
-if ! command -v liqoctl >/dev/null 2>&1; then
+# Install liqoctl when missing, or replace it when its version does not match
+# LIQO_VERSION (liqoctl install deploys the chart matching the binary's own
+# version, so a stale binary yields a stale Liqo install).
+if ! command -v liqoctl >/dev/null 2>&1 \
+    || [[ "$(liqoctl version 2>/dev/null | awk '/Client version/{print $3}')" != "${LIQO_VERSION}" ]]; then
     log "Installing liqoctl ${LIQO_VERSION}..."
     tmp_dir=$(mktemp -d)
     curl --fail -LS \
@@ -186,7 +190,7 @@ if ! command -v liqoctl >/dev/null 2>&1; then
     install -o root -g root -m 0755 "$tmp_dir/liqoctl" /usr/local/bin/liqoctl
     rm -rf "$tmp_dir"
 else
-    log "liqoctl already installed."
+    log "liqoctl ${LIQO_VERSION} already installed."
 fi
 
 # ===== 9. Install Liqo on cluster =====

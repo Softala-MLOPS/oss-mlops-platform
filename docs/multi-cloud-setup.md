@@ -135,7 +135,7 @@ sudo cat /etc/rancher/k3s/k3s.yaml > /root/.kube/config
 
 ```bash
 curl --fail -LS \
-  "https://github.com/liqotech/liqo/releases/download/v1.0.1/liqoctl-linux-amd64.tar.gz" \
+  "https://github.com/liqotech/liqo/releases/download/v1.2.0/liqoctl-linux-amd64.tar.gz" \
   | tar -xz
 
 sudo install -o root -g root -m 0755 liqoctl /usr/local/bin/liqoctl
@@ -150,7 +150,7 @@ liqoctl version
 Expected output (Server version appears after installing Liqo, see below):
 
 ```
-Client version: v1.0.1
+Client version: v1.2.0
 Server version: Unknown
 ```
 
@@ -299,13 +299,15 @@ liqoctl offload namespace mlflow --namespace-mapping-strategy EnforceSameName --
 
 Refer to [Liqo service offloading](https://docs.liqo.io/en/stable/examples/service-offloading.html) documentation for more details.
 
-### 6.3 (Optional) Offload `istio-system` for the inference step
+### 6.3 Offload `istio-system` for the inference step
 
-If the pipeline also uses the inference step (KServe via Istio), offload the namespace the same way:
+If the pipeline also uses the inference step (KServe via Istio), offload the namespace the same way. This is needed because the inference step calls `istio-ingressgateway.istio-system.svc.cluster.local`, which pods on cluster-b can only resolve once the service is mirrored too:
 
 ```bash
 liqoctl offload namespace istio-system --namespace-mapping-strategy EnforceSameName --pod-offloading-strategy Local
 ```
+
+> `multicloud-setup.sh` does this automatically when it detects KServe (pass `--no-inference` to skip it).
 
 ### 6.4 Run the test workload (Wine Quality / demo pipeline)
 
