@@ -15,11 +15,20 @@ This is the main guide for the simplified setup script that also optionally auto
 The above script bundles together manual steps that were in use previously. A guide for the manual steps are kept for referce, which can be found below. There's also a manual reference for setting up a VM instance from the Verda web-UI.
 
 [Multi-Cloud Setup Guide](docs/multi-cloud-setup.md) (manual setup)  
-[Verda Instance Setup Guide](docs/verda-instance-setup.md) (Verda instance setup)  
+[Verda Instance Setup Guide](docs/verda-instance-setup.md) (Verda instance setup)
+
+[Quick Demo Pipeline](docs/quick-demo.md) (fast peering/offloading test, no git commit needed)
 
 ## Tools
 
 [multicloud-setup.sh](tools/multicloud-setup.sh) (easy Verda cluster + peering setup)  
 [liqo-cleanup.sh](tools/liqo-cleanup.sh) (peering cleanup)  
 [cluster-setup-verda.sh](tools/cluster-setup-verda.sh) (Verda cluster setup)  
-[monitor-verda-activity.sh](tools/monitor-verda-activity.sh) (peering activity monitoring)  
+[monitor-verda-activity.sh](tools/monitor-verda-activity.sh) (peering activity monitoring)    
+[run-quick-demo.sh](tools/run-quick-demo.sh) (run the quick demo pipeline on demand + placement report)
+
+## Pipelines
+
+[pipelines/quick_demo](pipelines/quick_demo) (lightweight 3-step Kubeflow demo pipeline
+used by run-quick-demo.sh to test peering/offloading between the consumer and provider
+clusters in minutes instead of the longer full demo pipeline run)
