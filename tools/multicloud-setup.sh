@@ -18,7 +18,8 @@ set -euo pipefail
 # Options (defaults are automatic; values come from 'verda instance-types',
 # 'verda availability' and 'verda images' of the verda CLI):
 #   --gpu             provider has a GPU (installs the NVIDIA toolkit, patches Liqo)
-#   --with-inference  also offload istio-system (needed by the KServe inference step)
+#   --no-inference    skip offloading istio-system (auto-enabled when KServe is
+#                     detected; needed by the KServe inference step)
 #   --location CODE   Verda location (default: first one with the type in stock)
 #   --instance-type   Verda instance type (default: cheapest >= 4 vCPU / 16 GB)
 #   --os SLUG         OS image (default: Ubuntu 24.04 + newest CUDA)
@@ -33,7 +34,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLUSTER_ID="cluster-b"                     # Liqo cluster-id of the provider VM
 CONSUMER_CLUSTER_ID="kind-mlops-platform"  # Liqo cluster-id of the consumer
-LIQO_VERSION="v1.0.1"
+LIQO_VERSION="${LIQO_VERSION:-v1.2.0}"
 OUT="$HOME/cluster-b.yaml"                 # where the provider kubeconfig is stored
 REMOTE_SETUP="${SCRIPT_DIR}/cluster-setup-verda.sh"
 POD_CIDR=""                                # empty = auto-detect on the consumer
@@ -81,7 +82,7 @@ die() {
 }
 
 GPU=false
-WITH_INFERENCE=false
+WITH_INFERENCE=""                    # empty = auto-detect KServe
 PROVISION=false
 VERDA_HOST=""
 STEP=0
@@ -498,7 +499,8 @@ while [[ $# -gt 0 ]]; do
         --hostname)            PROVIDER_HOSTNAME="$2"; PROVISION_OPTS=true; shift 2 ;;
         --spot)                SPOT=true; PROVISION_OPTS=true; shift ;;
         --gpu)                 GPU=true; shift ;;
-        --with-inference)      WITH_INFERENCE=true; shift ;;
+        --with-inference)      WITH_INFERENCE=true; shift ;;   # force on
+        --no-inference)        WITH_INFERENCE=false; shift ;;  # force off
         -*)                    die "unknown option: $1 (see --help)" ;;
         *)
             [[ -z "$VERDA_HOST" ]] \
@@ -527,7 +529,11 @@ if $PROVISION; then
         || die "'jq' is required for provisioning mode (install with: sudo apt install jq)"
 fi
 
-if ! command -v liqoctl >/dev/null 2>&1; then
+# Install liqoctl when missing, or replace it when its version does not match
+# LIQO_VERSION (liqoctl install deploys the chart matching the binary's own
+# version, so a stale binary yields a stale Liqo install).
+if ! command -v liqoctl >/dev/null 2>&1 \
+    || [[ "$(liqoctl version 2>/dev/null | awk '/Client version/{print $3}')" != "${LIQO_VERSION}" ]]; then
     step "installing liqoctl ${LIQO_VERSION} (consumer)"
     tmp_dir=$(mktemp -d)
     curl --fail -LS \
@@ -576,7 +582,7 @@ else
     [[ -f "$REMOTE_SETUP" ]] || die "cluster-setup-verda.sh not found at $REMOTE_SETUP"
     scp "${SSH_OPTS[@]}" "$REMOTE_SETUP" "root@${VERDA_HOST}:${REMOTE_SCRIPT}" >/dev/null
     run_remote "rm -f ${REMOTE_EXIT}" || true
-    run_remote "nohup bash -c 'ENABLE_NVIDIA_TOOLKIT=${GPU} bash ${REMOTE_SCRIPT}; echo \$? > ${REMOTE_EXIT}' > ${REMOTE_LOG} 2>&1 < /dev/null & echo launched" >/dev/null
+    run_remote "nohup bash -c 'ENABLE_NVIDIA_TOOLKIT=${GPU} LIQO_VERSION=${LIQO_VERSION} bash ${REMOTE_SCRIPT}; echo \$? > ${REMOTE_EXIT}' > ${REMOTE_LOG} 2>&1 < /dev/null & echo launched" >/dev/null
     wait_for_provider_bootstrap
 fi
 
@@ -591,9 +597,27 @@ note "saved to $OUT"
 
 # ===== (6) Liqo on the consumer =====
 step "installing Liqo (consumer)"
-if kubectl get ns liqo >/dev/null 2>&1; then
+# Check for the actual Liqo deployment, not just the namespace: 'liqoctl
+# uninstall' removes the components but leaves an empty 'liqo' namespace
+# behind, which would be mistaken for a working install and make 'liqoctl
+# peer' fail later (the cluster-id configmap is missing).
+if kubectl -n liqo get deploy liqo-controller-manager >/dev/null 2>&1; then
     note "Liqo already installed"
 else
+    if kubectl get ns liqo >/dev/null 2>&1; then
+        note "removing leftover 'liqo' namespace from a previous uninstall"
+        kubectl delete ns liqo --ignore-not-found --wait=true --timeout=180s >/dev/null \
+            || die "could not remove the leftover 'liqo' namespace (inspect with: kubectl get all -n liqo; if it is stuck Terminating, remove its finalizers)"
+    fi
+    # Helm installs chart CRDs only when missing and never upgrades existing
+    # ones, so CRDs kept behind by 'liqoctl uninstall' would reject resources
+    # that use fields added in newer Liqo versions (e.g. the v1.2.0 firewall
+    # action 'tcpmssclamp'). A fresh install starts from a clean slate.
+    stale_crds=$(kubectl get crds -o name 2>/dev/null | grep -c '\.liqo\.io$' || true)
+    if [[ "$stale_crds" -gt 0 ]]; then
+        note "removing ${stale_crds} stale Liqo CRDs left by a previous install"
+        kubectl get crds -o name | grep '\.liqo\.io$' | xargs -r kubectl delete >/dev/null
+    fi
     [[ -n "$POD_CIDR" ]]     || POD_CIDR=$(detect_pod_cidr)
     [[ -n "$SERVICE_CIDR" ]] || SERVICE_CIDR=$(detect_service_cidr)
     [[ -n "$POD_CIDR" ]]     || die "could not detect the consumer pod CIDR (set POD_CIDR in this script)"
@@ -622,6 +646,17 @@ step "offloading namespaces"
 offload_namespace kubeflow --namespace-mapping-strategy EnforceSameName
 offload_namespace mlflow --namespace-mapping-strategy EnforceSameName \
     --pod-offloading-strategy Local
+if [[ -z "$WITH_INFERENCE" ]]; then
+    # Auto: the demo pipeline's inference step calls the Istio ingress gateway,
+    # which pods on the provider can only resolve when istio-system is mirrored
+    # too. Detect KServe so the default demo works end to end.
+    if kubectl get crd inferenceservices.serving.kserve.io >/dev/null 2>&1; then
+        WITH_INFERENCE=true
+        note "KServe detected: offloading istio-system for the inference step (--no-inference to skip)"
+    else
+        WITH_INFERENCE=false
+    fi
+fi
 if $WITH_INFERENCE; then
     offload_namespace istio-system --namespace-mapping-strategy EnforceSameName \
         --pod-offloading-strategy Local
