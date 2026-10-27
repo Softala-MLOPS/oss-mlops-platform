@@ -1,0 +1,9 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Cached venv created by tools/run-quick-demo.sh on the consumer VM
+.venv-quick-demo/
+
+# Provider kubeconfig fetched by tools/multicloud-setup.sh when run elsewhere
+cluster-b.yaml
