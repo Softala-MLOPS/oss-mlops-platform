@@ -10,12 +10,22 @@
 import argparse
 import sys
 import time
+import warnings
 from urllib.request import urlopen
 
 import kfp
 
 from pipelines.quick_demo import args as default_args
 from pipelines.quick_demo.pipeline import build_pipeline
+
+# The quick pipeline deliberately compiles in V2_COMPATIBLE mode (the kfp.v2
+# components need it, see pipeline.py). On every submission kfp prints
+# "V2_COMPATIBLE execution mode is at Beta quality. Some pipeline features
+# may not work as expected." - that disclaimer is known-by-design, so filter
+# it out here instead of pasting kfp source lines into the run output.
+warnings.filterwarnings(
+    "ignore", message=r"^V2_COMPATIBLE execution mode is at Beta quality\."
+)
 
 KFP_ENDPOINT = "http://localhost:8080"
 
@@ -82,10 +92,10 @@ def main() -> int:
         enable_caching=False,
     )
     run_id = run.run_id
+    # No KFP UI pointer here: run-quick-demo.sh prints it in its preflight and
+    # again in the final takeaway line, so waiting only says what is happening.
     print(f"Run submitted: {run_id}")
-    print("Watch it in the KFP UI at http://localhost:8080 "
-          "(open in a browser with the port-forward active).\n"
-          "Waiting for the run to finish ...")
+    print("Waiting for the run to finish ...")
 
     started = time.monotonic()
     try:
@@ -94,18 +104,20 @@ def main() -> int:
     except Exception as exc:  # kfp raises TimeoutError-shaped exceptions
         print(f"ERROR: run {run_id} did not finish within "
               f"{cli.timeout_minutes} minutes ({exc})", file=sys.stderr)
-        print("Check the run in the KFP UI at http://localhost:8080.",
+        print(f"Check the run in the KFP UI at {KFP_ENDPOINT}.",
               file=sys.stderr)
         return 1
 
     run_detail = client.get_run(run_id)
     status = run_detail.run.status
     elapsed = time.monotonic() - started
-    print(f"Run {run_id} finished with status '{status}' "
-          f"in {elapsed:.0f}s ({elapsed / 60:.1f} min).")
+    # No run id on the success line: it is already above ("Run submitted: ...").
+    print(f"Run finished with status '{status}' in "
+          f"{elapsed:.0f}s ({elapsed / 60:.1f} min).")
     if status != "Succeeded":
-        print("Run failed - inspect the steps in the KFP UI at "
-              "http://localhost:8080.", file=sys.stderr)
+        print(f"Run {run_id} failed with status '{status}' in "
+              f"{elapsed:.0f}s ({elapsed / 60:.1f} min) - inspect the steps "
+              f"in the KFP UI at {KFP_ENDPOINT}.", file=sys.stderr)
         return 1
     return 0
 

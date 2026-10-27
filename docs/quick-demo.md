@@ -57,30 +57,46 @@ The script:
 
 1. preflights kubectl and the KFP port-forward (fails with the exact
    `kubectl port-forward` command to run if it is not active),
-2. checks the python environment (`kfp~=1.8.14`, same version family the
+2. checks the python environment (`kfp 1.8.x`, the version family the
    cluster's V2-compatible mode expects),
 3. submits `pipelines.quick_demo.submit_quick` and waits for the run to
    finish, reporting the KFP run id and final status,
 4. prints the **per-step placement report**:
-   - every pipeline pod of this run with its node and phase, marked
-     `LOCAL` or `OFFLOADED (cluster-b)`,
    - the Liqo virtual node Ready state (peering health),
-   - when a provider kubeconfig exists (default `~/cluster-b.yaml`, as saved
-     by `multicloud-setup.sh`): the same pods as seen from the provider
-     (Verda) k3s cluster - the proof that the pods actually execute there,
-5. warns when the virtual node was Ready but nothing was scheduled onto it
-   (that usually just means the consumer had spare capacity; Liqo schedules
-   opportunistically within the default pod offloading strategy), and exits
-   non-zero when the run fails so it can be used in scripts.
+   - every pipeline pod of this run with its node and phase, marked
+     `LOCAL` or `OFFLOADED`,
+   - and, when a provider kubeconfig exists (default `~/cluster-b.yaml`, as
+     saved by `multicloud-setup.sh`), a `PROVIDER` column confirming that
+     the same pod is visible on the provider (Verda) k3s cluster - the
+     cross-cluster proof that the pod really executed there, without
+     listing the pods a second time,
+5. ends with a one-line takeaway (`N/M steps offloaded via cluster-b, X
+   confirmed on the provider`), warns when the virtual node was Ready but
+   nothing was scheduled onto it (that usually just means the consumer had
+   spare capacity; Liqo schedules opportunistically within the default pod
+   offloading strategy), and exits non-zero when the run fails so it can be
+   used in scripts.
 
-Example output (per-step table):
+Example output (placement report):
 
 ```
-POD                                                            NODE                  PHASE       PLACEMENT
-quick-demo-pipeline-...-pull-data-...                          kind-mlops-platform   Succeeded   LOCAL
-quick-demo-pipeline-...-preprocess-...                         cluster-b             Succeeded   OFFLOADED
-quick-demo-pipeline-...-train-light-...                        cluster-b             Succeeded   OFFLOADED
+[13:37:46] (4/4) placement report: which cluster ran each step
+[13:37:46] > virtual node cluster-b: Ready (peering up)
+POD                                                       NODE                  PHASE       PLACEMENT  PROVIDER
+quick-demo-pipeline-...-pull-data-...                     cluster-b             Succeeded   OFFLOADED  yes
+quick-demo-pipeline-...-preprocess-...                    cluster-b             Succeeded   OFFLOADED  yes
+quick-demo-pipeline-...-train-light-...                   cluster-b             Succeeded   OFFLOADED  yes
+[13:37:46] === quick demo done: 3/3 steps offloaded via cluster-b, 3 confirmed on the provider ===
+[13:37:46] > pipelinerun details in the KFP UI at http://localhost:8080
 ```
+
+Console formatting: step banners, notes and the placement cells are colored
+when stdout is a terminal (bold/cyan/magenta/red - a palette chosen to stay
+readable on dark and light backgrounds alike). Piped or redirected output,
+and `NO_COLOR` (https://no-color.org), fall back to plain text. The kfp
+`V2_COMPATIBLE execution mode is at Beta quality` warning is silenced in
+`submit_quick.py`: the mode is required by the `kfp.v2` components and
+chosen on purpose, so the disclaimer would only bury the useful output.
 
 ## MLflow toggle
 
