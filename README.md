@@ -8,7 +8,7 @@ The testing environment is a cPouta VM in CSC and a VM in Verda. The consumer cl
 
 ## Documentation
 
-This is the main guide for the simplified setup script that also optionally automates setting up the external VM using the [Verda CLI tool](https://docs.verda.com/cli/).
+This is the main guide for the simplified setup script that also optionally automates setting up the external VM using the [Verda CLI tool](https://docs.verda.com/cli/):
 
 [Easy Multi-Cloud Setup](docs/easy-setup-info.md)  
 
