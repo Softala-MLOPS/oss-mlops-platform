@@ -140,6 +140,9 @@ ensure_verda_cli() {
     rm -f "$installer"
     [[ -x "$bin_dir/verda" ]] || die "Verda CLI was not installed to $bin_dir/verda"
     case ":${PATH}:" in *":${bin_dir}:"*) ;; *) export PATH="${bin_dir}:${PATH}" ;; esac
+    # Make 'verda' available in future shells as well (idempotent).
+    grep -qxF 'export PATH="$HOME/.local/bin:$PATH"' "${HOME}/.bashrc" 2>/dev/null \
+        || echo 'export PATH="$HOME/.local/bin:$PATH"' >> "${HOME}/.bashrc"
     VERDA_BIN="$bin_dir/verda"
 }
 
