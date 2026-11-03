@@ -28,36 +28,47 @@ set -euo pipefail
 #
 # Every step is skipped when already done, so it is safe to re-run.
 # Disconnect with tools/liqo-cleanup.sh --delete-vm (the VM bills until deleted).
+#
+# Shared defaults come from tools/multicloud.conf (written once by
+# tools/configure.sh); env vars override the config and the CLI flags above
+# override both.
 # ===========================
 
-# Adjust the following to change cluster IDs, versions, timeouts etc.
+# ===== shared config (tools/configure.sh) =====
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CLUSTER_ID="cluster-b"                     # Liqo cluster-id of the provider VM
-CONSUMER_CLUSTER_ID="kind-mlops-platform"  # Liqo cluster-id of the consumer
-LIQO_VERSION="${LIQO_VERSION:-v1.2.0}"
-OUT="$HOME/cluster-b.yaml"                 # where the provider kubeconfig is stored
-REMOTE_SETUP="${SCRIPT_DIR}/cluster-setup-verda.sh"
-POD_CIDR=""                                # empty = auto-detect on the consumer
-SERVICE_CIDR=""                            # empty = auto-detect on the consumer
-GPU_COUNT=1
-BOOTSTRAP_TIMEOUT=1200                     # seconds to wait for the provider setup
-PEER_TIMEOUT=300                           # seconds to wait for the virtual node
+CONF="${MLOPS_MULTICLOUD_CONFIG:-${SCRIPT_DIR}/multicloud.conf}"
+if [[ -f "$CONF" ]]; then
+    # shellcheck source=/dev/null
+    . "$CONF"
+fi
 
-# ===== what to provision (edit here, or override with the flags above) =====
-# Empty/false values resolve automatically (see resolve_provider_specs and
+# Adjust the following to change cluster IDs, versions, timeouts etc.
+CLUSTER_ID="${CLUSTER_ID:-${PROVIDER_CLUSTER_ID:-cluster-b}}"  # Liqo cluster-id of the provider VM
+CONSUMER_CLUSTER_ID="${CONSUMER_CLUSTER_ID:-kind-mlops-platform}"  # Liqo cluster-id of the consumer
+LIQO_VERSION="${LIQO_VERSION:-v1.2.0}"
+OUT="${PROVIDER_KUBECONFIG:-$HOME/cluster-b.yaml}"  # where the provider kubeconfig is stored
+REMOTE_SETUP="${SCRIPT_DIR}/cluster-setup-verda.sh"
+POD_CIDR="${POD_CIDR:-}"                   # empty = auto-detect on the consumer
+SERVICE_CIDR="${SERVICE_CIDR:-}"           # empty = auto-detect on the consumer
+GPU_COUNT="${GPU_COUNT:-1}"
+BOOTSTRAP_TIMEOUT="${BOOTSTRAP_TIMEOUT:-1200}"  # seconds to wait for the provider setup
+PEER_TIMEOUT="${PEER_TIMEOUT:-300}"        # seconds to wait for the virtual node
+
+# ===== what to provision (see tools/multicloud.conf for all defaults) =====
+# Empty values resolve automatically (see resolve_provider_specs and
 # resolve_image); the instance is looked up by PROVIDER_HOSTNAME on re-runs.
-PROVIDER_HOSTNAME="cluster-b"   # --hostname: instance hostname (reused on re-runs)
-INSTANCE_TYPE=""                # --instance-type: empty = cheapest with CPU_COUNT/MEM_GB
-LOCATION_CODE=""                # --location: empty = first location with stock
-IMAGE_SLUG=""                   # --os: empty = Ubuntu 24.04 + newest CUDA
-OS_VOLUME_SIZE=50               # OS volume size in GiB
-SPOT=false                      # --spot: spot instance (evictable)
-CPU_COUNT=4                     # minimum vCPUs when INSTANCE_TYPE is empty
-MEM_GB=16                       # minimum RAM (GiB) when INSTANCE_TYPE is empty
-SSH_PUBLIC_KEY_FILE=""          # empty = first key in ~/.ssh to register on Verda
-VM_READY_WAIT=1200              # seconds until a created/started instance is running
-PROVIDER_SSH_WAIT=900           # seconds until SSH answers on a freshly provisioned VM
-VERDA_BIN=""                    # resolved by ensure_verda_cli
+PROVIDER_HOSTNAME="${PROVIDER_HOSTNAME:-cluster-b}"  # --hostname: instance name (reused on re-runs)
+INSTANCE_TYPE="${INSTANCE_TYPE:-}"   # --instance-type: empty = cheapest with CPU_COUNT/MEM_GB
+LOCATION_CODE="${LOCATION_CODE:-}"   # --location: empty = first location with stock
+IMAGE_SLUG="${IMAGE_SLUG:-}"         # --os: empty = Ubuntu 24.04 + newest CUDA
+OS_VOLUME_SIZE="${OS_VOLUME_SIZE:-50}"  # OS volume size in GiB
+SPOT=false                           # --spot: spot instance (evictable)
+CPU_COUNT="${CPU_COUNT:-4}"          # minimum vCPUs when INSTANCE_TYPE is empty
+MEM_GB="${MEM_GB:-16}"               # minimum RAM (GiB) when INSTANCE_TYPE is empty
+SSH_PUBLIC_KEY_FILE="${SSH_PUBLIC_KEY_FILE:-}"  # empty = first key in ~/.ssh to register on Verda
+VM_READY_WAIT="${VM_READY_WAIT:-1200}"  # seconds until a created/started instance is running
+PROVIDER_SSH_WAIT="${PROVIDER_SSH_WAIT:-900}"  # seconds until SSH answers on a fresh VM
+VERDA_BIN=""                         # resolved by ensure_verda_cli
 NEW_PROVIDER=0                  # 1 when this run created the instance
 PROVIDED_VM=""                  # Verda instance id in use
 SSH_OPTS=()
@@ -338,6 +349,10 @@ resolve_image() {
 # Create (or reuse) the provider VM. Sets PROVIDED_VM / NEW_PROVIDER / VERDA_HOST.
 provision_provider() {
     step "provider VM (Verda)"
+    if [[ "${MAX_PROVIDERS:-1}" -gt 1 ]]; then
+        note "MAX_PROVIDERS=${MAX_PROVIDERS}: multiple concurrent providers are not supported yet -"
+        note "connecting exactly one provider VM (the limit is enforced by a later script)"
+    fi
     ensure_verda_cli
     require_verda_credentials
 
@@ -491,6 +506,16 @@ clear_stale_provider_state() {
 }
 
 # ===== arguments =====
+# CREATE_KIND / CREATE_PRICING from tools/multicloud.conf map onto the per-run
+# switches; the CLI flags below still override them.
+case "${CREATE_KIND:-}" in
+    gpu) GPU=true ;;   # instance kind gpu = --gpu behavior
+    cpu) GPU=false ;;
+esac
+case "${CREATE_PRICING:-}" in
+    spot) SPOT=true ;;           # pricing spot = --spot behavior
+    on-demand) SPOT=false ;;
+esac
 PROVISION_OPTS=false
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -646,9 +671,27 @@ fi
 
 # ===== (8) namespace offloading =====
 step "offloading namespaces"
-offload_namespace kubeflow --namespace-mapping-strategy EnforceSameName
-offload_namespace mlflow --namespace-mapping-strategy EnforceSameName \
-    --pod-offloading-strategy Local
+OFFLOAD_NAMESPACES="${OFFLOAD_NAMESPACES:-kubeflow mlflow}"
+# Namespaces in OFFLOAD_LOCAL_POD_NAMESPACES keep their pods on the consumer
+# (Local) while Liqo's service reflection mirrors their Services to the
+# provider: pods offloaded to the provider reach MLflow/MinIO over DNS names
+# like mlflow.mlflow.svc.cluster.local, which only resolve when the service is
+# mirrored. Namespaces NOT in the list get the default pod strategy, which
+# also schedules future pods remotely (the kubeflow namespace).
+local_pod_namespaces="${OFFLOAD_LOCAL_POD_NAMESPACES:-mlflow}"
+for ns in $OFFLOAD_NAMESPACES; do
+    if [[ " $local_pod_namespaces " == *" $ns "* ]]; then
+        offload_namespace "$ns" --namespace-mapping-strategy EnforceSameName \
+            --pod-offloading-strategy Local
+    else
+        offload_namespace "$ns" --namespace-mapping-strategy EnforceSameName
+    fi
+done
+# istio-system (the KServe inference ingress gateway) has its own switch:
+case "${OFFLOAD_ISTIO:-auto}" in
+    always) WITH_INFERENCE=true ;;
+    never)  WITH_INFERENCE=false ;;
+esac
 if [[ -z "$WITH_INFERENCE" ]]; then
     # Auto: the demo pipeline's inference step calls the Istio ingress gateway,
     # which pods on the provider can only resolve when istio-system is mirrored

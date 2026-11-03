@@ -19,11 +19,23 @@ set -euo pipefail
 #   liqo-cleanup.sh --delete-vm     also DELETE the Verda VM + volumes (stops billing)
 #
 # The VM flags use the Verda CLI ("verda") and Verda Cloud API credentials.
+#
+# Shared settings come from tools/multicloud.conf (tools/configure.sh): the
+# provider cluster-id (PROVIDER_CLUSTER_ID -> REMOTE_ID), kubeconfig location
+# (PROVIDER_KUBECONFIG) and idle-action defaults for the monitor script.
+# REMOTE_KUBECONFIG=path still overrides everything.
 # ===========================
 
-REMOTE_ID="cluster-b"
+# ===== shared config (tools/configure.sh) =====
+CONF="${MLOPS_MULTICLOUD_CONFIG:-$(dirname "${BASH_SOURCE[0]}")/multicloud.conf}"
+if [[ -f "$CONF" ]]; then
+    # shellcheck source=/dev/null
+    . "$CONF"
+fi
+
+REMOTE_ID="${REMOTE_ID:-${PROVIDER_CLUSTER_ID:-cluster-b}}"
 TENANT_NS="liqo-tenant-${REMOTE_ID}"
-REMOTE_KUBECONFIG="${REMOTE_KUBECONFIG:-}"
+REMOTE_KUBECONFIG="${REMOTE_KUBECONFIG:-${PROVIDER_KUBECONFIG:-}}"
 
 log()  { echo "[$(date '+%H:%M:%S')] $*"; }
 note() { printf '> %s\n' "$*"; }

@@ -27,7 +27,7 @@ warnings.filterwarnings(
     "ignore", message=r"^V2_COMPATIBLE execution mode is at Beta quality\."
 )
 
-KFP_ENDPOINT = "http://localhost:8080"
+KFP_ENDPOINT = default_args.kfp_ui_url  # tools/multicloud.conf (tools/configure.sh)
 
 
 def endpoint_reachable(url: str, timeout: float = 8.0) -> bool:

@@ -7,3 +7,6 @@ __pycache__/
 
 # Provider kubeconfig fetched by tools/multicloud-setup.sh when run elsewhere
 cluster-b.yaml
+
+# Per-instance configuration (tools/configure.sh) - not committed
+tools/multicloud.conf

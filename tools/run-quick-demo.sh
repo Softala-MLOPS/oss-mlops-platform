@@ -36,20 +36,31 @@ set -euo pipefail
 #   --url/--target/--alpha/--l1-ratio/--run-name/--experiment-name:
 #                       forwarded to pipelines.quick_demo.submit_quick
 #
+#   --url/--target/--alpha/--l1-ratio/--run-name/--experiment-name:
+#                       forwarded to pipelines.quick_demo.submit_quick
+#
+# Shared defaults come from tools/multicloud.conf (written once by
+# tools/configure.sh); env vars override the config, CLI flags override both.
+#
 # Requires on the consumer VM: kubectl, curl, jq and, for the KFP API
 # connection, an active port-forward:
 #   kubectl port-forward svc/ml-pipeline-ui -n kubeflow 8080:80
 # Details in docs/quick-demo.md. Disconnect peering with tools/liqo-cleanup.sh.
 # ===========================
 
-# Adjust the following to change cluster IDs, versions, timeouts etc.
+# ===== shared config (tools/configure.sh) =====
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-KFP_UI_URL="http://localhost:8080"         # must match submit_quick.KFP_ENDPOINT
+CONF="${MLOPS_MULTICLOUD_CONFIG:-${SCRIPT_DIR}/multicloud.conf}"
+if [[ -f "$CONF" ]]; then
+    # shellcheck source=/dev/null
+    . "$CONF"
+fi
+KFP_UI_URL="${KFP_UI_URL:-http://localhost:8080}"   # must match submit_quick.KFP_ENDPOINT
 VENV_DIR_DEFAULT="${REPO_DIR}/.venv-quick-demo"
 VIRTUAL_NODE_DEFAULT="cluster-b"           # Liqo cluster-id of the provider VM
 PROVIDER_KUBECONFIG_DEFAULT="${HOME}/cluster-b.yaml"  # multicloud-setup.sh output
-PIPELINE_TIMEOUT_MINUTES=20                # default until --timeout-minutes
+PIPELINE_TIMEOUT_MINUTES="${PIPELINE_TIMEOUT_MINUTES:-20}"  # default until --timeout-minutes
 
 # ===== helpers =====
 
@@ -110,7 +121,7 @@ trap 'printf "%sERROR: quick demo failed at line %s%s\n" "$C_ERR" "${LINENO}" "$
 
 # ===== arguments =====
 WITH_MLFLOW=false
-VIRTUAL_NODE="${VIRTUAL_NODE:-$VIRTUAL_NODE_DEFAULT}"
+VIRTUAL_NODE="${VIRTUAL_NODE:-${PROVIDER_CLUSTER_ID:-$VIRTUAL_NODE_DEFAULT}}"
 PROVIDER_KUBECONFIG="${PROVIDER_KUBECONFIG:-$PROVIDER_KUBECONFIG_DEFAULT}"
 PYTHON_BASE="${PYTHON_BASE:-python3}"
 VENV_DIR="${VENV_DIR:-$VENV_DIR_DEFAULT}"

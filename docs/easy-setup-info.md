@@ -22,6 +22,24 @@ Replace the manual multi-cloud setup with one command and ultimately have cluste
   API (see below).
 - All options and defaults: `./multicloud-setup.sh --help`.
 
+### One-time configuration
+
+Run [`tools/configure.sh`](../tools/configure.sh) once per consumer instance
+before the setup scripts. It asks a handful of organizer-facing questions -
+what kind of provider instances should be created (CPU/GPU), how they are
+billed (on-demand/spot), whether an idle monitor should tear providers down
+(and after how long, and how), how many provider VMs may exist and whether
+the consumer platform install should run - and writes everything, including
+all developer-facing defaults, to `tools/multicloud.conf`. Every tool in
+`tools/` reads that file; precedence is
+
+    built-in defaults < tools/multicloud.conf < environment < CLI flags
+
+so any single flag or exported variable still overrides the config. Secrets
+(Verda API credentials) are never written to the config, they stay via
+`verda auth login` or `VERDA_CLIENT_ID`/`VERDA_CLIENT_SECRET`. The file is
+gitignored (it is per instance); re-running the wizard regenerates it.
+
 ### Provisioning the VM automatically
 
 - Needs Verda Cloud API credentials: create them once in the Verda console
@@ -45,8 +63,8 @@ Replace the manual multi-cloud setup with one command and ultimately have cluste
   Example: `./multicloud-setup.sh --instance-type CPU.4V.16G --location FIN-01`
 
   The script prints the values it picks when it provisions, so the easiest
-  start is to run it once and adjust from there. You can also change the
-  defaults in the **what to provision** block at the top of the script.
+  start is to run it once and adjust from there. Defaults (instance type,
+  location, image, key, timeouts) live in `tools/multicloud.conf`.
 - Provisioning is fully non-interactive. This is done using the [verda cli tool](https://docs.verda.com/cli/).
 - The consumer's SSH public key is registered on Verda automatically. You may need to create a keypair first with `ssh-keygen` if you don't have one.
 - The instance is reused when you re-run the script (looked up by its hostname,

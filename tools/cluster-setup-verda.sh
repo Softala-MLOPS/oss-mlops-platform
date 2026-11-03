@@ -26,6 +26,16 @@ set -euo pipefail
 # Usage: Run as root on a fresh Ubuntu 24.04 VM on Verda
 # ======================================================
 
+# ===== shared config (tools/configure.sh) =====
+# Defaults can come from tools/multicloud.conf (next to this script, or via
+# MLOPS_MULTICLOUD_CONFIG); multicloud-setup.sh passes its values as env vars,
+# which win over the config either way.
+CONF="${MLOPS_MULTICLOUD_CONFIG:-$(dirname "${BASH_SOURCE[0]}")/multicloud.conf}"
+if [[ -f "$CONF" ]]; then
+    # shellcheck source=/dev/null
+    . "$CONF"
+fi
+
 LIQO_VERSION="${LIQO_VERSION:-v1.2.0}"
 CLUSTER_ID="${CLUSTER_ID:-cluster-b}"
 ENABLE_NVIDIA_TOOLKIT="${ENABLE_NVIDIA_TOOLKIT:-false}"
