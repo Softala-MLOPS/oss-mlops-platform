@@ -14,7 +14,7 @@
 
 3. Configure the instance:
    - **Location:** Closest location or whatever has the needed resources available.
-   - **OS:** Ubuntu 24.04 + latest CUDA version (choose this from the dropdown menu)
+   - **OS:** Ubuntu 24.04 + latest CUDA version for GPU instances, plain Ubuntu 24.04 without CUDA for CPU instances (choose this from the dropdown menu)
    - **Storage:** 50 GB (included in the OS volume, you can skip the **Additional Storage** section)
 
 > **Note:** Prefer using the same Ubuntu version on both clusters. The multi-cloud setup has been tested to work with a newer Ubuntu version for the OSS-MLOps Platform environment, and 24.04 here, but maximum compatibility is preferred.

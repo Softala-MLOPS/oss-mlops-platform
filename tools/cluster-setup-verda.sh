@@ -19,7 +19,11 @@ set -euo pipefail
 #   - Transfer cluster-b.yaml to cPouta
 #   - Run liqoctl peer from cPouta
 #   - Run liqoctl offload commands from cPouta
-#   - Patch ResourceSlice: kubectl patch resourceslice cluster-b -n liqo-tenant-cluster-b --type=merge -p '{"spec":{"resources":{"nvidia.com/gpu":"1"}}}'
+#   - Advertise GPU (Liqo v1.x): patch the VirtualNode's resourceQuota -
+#     kubectl patch virtualnode cluster-b -n liqo-tenant-cluster-b --type=merge -p '{"spec":{"resourceQuota":{"hard":{"nvidia.com/gpu":"1"}}}}'
+#     (the v0.x-era ResourceSlice patch no longer applies: the ResourceSlice
+#     is only the auth handshake now, and bare 'resourceslice' resolves to
+#     the unrelated Kubernetes DRA ResourceSlice)
 #   - Label virtual node: kubectl label node cluster-b nvidia.com/gpu=true
 #   - For GPU support: ENABLE_NVIDIA_TOOLKIT=true ./cluster-setup-verda.sh
 #
@@ -83,10 +87,14 @@ sysctl --system
 if [ "$ENABLE_NVIDIA_TOOLKIT" = "true" ]; then
     if ! command -v nvidia-ctk >/dev/null 2>&1; then
         log "Installing NVIDIA container toolkit..."
-        dist=$(. /etc/os-release; echo ${ID}${VERSION_ID})
+        # The repo .list is distro-agnostic - there is no per-distro path
+        # ('stable/deb/${ID}${VERSION_ID}/...' 404s) and apt substitutes
+        # $(ARCH) in the .list itself. Remove the old keyring first: gpg
+        # --dearmor prompts before overwriting, which fails without a tty.
+        rm -f /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
         curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey \
             | gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
-        curl -fsSL "https://nvidia.github.io/libnvidia-container/stable/deb/${dist}/nvidia-container-toolkit.list" \
+        curl -fsSL "https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list" \
             | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#' \
             | tee /etc/apt/sources.list.d/nvidia-container-toolkit.list > /dev/null
         apt_get update -y
@@ -103,16 +111,24 @@ if ! systemctl is-active --quiet k3s 2>/dev/null; then
     log "Installing k3s..."
     curl -sfL https://get.k3s.io | sh -
 
-    # Configure NVIDIA runtime for k3s if toolkit is installed
+    # The nvidia runtime does not need to be configured manually: current k3s
+    # auto-detects nvidia-container-runtime (installed above) and registers a
+    # matching runtime (with runtimeClassName 'nvidia') in the base containerd
+    # config it generates. A manual config.toml.tmpl must NOT be written for
+    # this: k3s uses it as the WHOLE config, so a bare template drops all base
+    # settings (CNI bin/conf dirs -> node stuck NotReady with "cni plugin not
+    # initialized"), and including the base template conflicts with the nvidia
+    # runtime the base template already defines (duplicate TOML table ->
+    # containerd exits).
     if [ "$ENABLE_NVIDIA_TOOLKIT" = "true" ] && [ -d /var/lib/rancher/k3s/agent/etc/containerd ]; then
-        log "Configuring NVIDIA runtime for k3s..."
-        cat > /var/lib/rancher/k3s/agent/etc/containerd/config.toml.tmpl <<CT
-[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.nvidia]
-  runtime_type = "io.containerd.runc.v2"
-  [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.nvidia.options]
-    BinaryName = "/usr/bin/nvidia-container-runtime"
-CT
-        systemctl restart k3s || true
+        # k3s regenerates the config on every start; give it a moment.
+        sleep 5
+        if grep -q "runtimes.*nvidia" /var/lib/rancher/k3s/agent/etc/containerd/config.toml 2>/dev/null; then
+            log "k3s containerd has the nvidia runtime registered."
+        else
+            log "WARNING: nvidia runtime not found in the k3s containerd config -"
+            log "         GPU pods will not start (check k3s/containerd logs)."
+        fi
     fi
 else
     log "k3s already running."
@@ -227,8 +243,8 @@ log "  2. Peer:  liqoctl peer --kubeconfig ~/.kube/config --remote-kubeconfig ~/
 log "  3. Offload namespaces:"
 log "     liqoctl offload namespace kubeflow"
 log "     liqoctl offload namespace mlflow --namespace-mapping-strategy EnforceSameName --pod-offloading-strategy Local"
-log "  4. [GPU only] Patch ResourceSlice and label virtual node:"
-log "     kubectl patch resourceslice cluster-b -n liqo-tenant-cluster-b --type=merge -p '{\"spec\":{\"resources\":{\"nvidia.com/gpu\":\"1\"}}}'"
+log "  4. [GPU only] Advertise GPU on the virtual node (Liqo v1.x: VirtualNode quota):"
+log "     kubectl patch virtualnode cluster-b -n liqo-tenant-cluster-b --type=merge -p '{\"spec\":{\"resourceQuota\":{\"hard\":{\"nvidia.com/gpu\":\"1\"}}}}'"
 log "     kubectl label node cluster-b nvidia.com/gpu=true"
 log ""
 log "Cluster ID: ${CLUSTER_ID}"

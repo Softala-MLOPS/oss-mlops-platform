@@ -16,13 +16,16 @@ set -euo pipefail
 #                      creation until deleted; re-runs reuse it.
 #
 # Options (defaults are automatic; values come from 'verda instance-types',
-# 'verda availability' and 'verda images' of the verda CLI):
+# 'verda availability' and 'verda images' of the verda CLI; with --spot the
+# stock comes from 'verda availability --spot' - spot and on-demand stock
+# lists differ, so a type can be in stock in only one of them):
 #   --gpu             provider has a GPU (installs the NVIDIA toolkit, patches Liqo)
 #   --no-inference    skip offloading istio-system (auto-enabled when KServe is
 #                     detected; needed by the KServe inference step)
 #   --location CODE   Verda location (default: first one with the type in stock)
 #   --instance-type   Verda instance type (default: cheapest >= 4 vCPU / 16 GB)
-#   --os SLUG         OS image (default: Ubuntu 24.04 + newest CUDA)
+#   --os SLUG         OS image (default: Ubuntu 24.04 + newest CUDA with --gpu,
+#                     plain Ubuntu 24.04 without CUDA otherwise)
 #   --hostname NAME   instance hostname (default: cluster-b; reused on re-runs)
 #   --spot            spot instance instead of on-demand (evictable)
 #
@@ -82,6 +85,7 @@ die() {
 }
 
 GPU=false
+advertised=false
 WITH_INFERENCE=""                    # empty = auto-detect KServe
 PROVISION=false
 VERDA_HOST=""
@@ -239,6 +243,13 @@ wait_instance_ready() {
 # or first available location.
 resolve_provider_specs() {
     if $GPU; then PROVIDER_KIND="gpu"; else PROVIDER_KIND="cpu"; fi
+    # Spot and on-demand have separate stock lists ('verda availability'
+    # shows on-demand stock, 'verda availability --spot' the spot stock), and
+    # a type can be in stock in only one of them at a time. Always check the
+    # list matching --spot, or in-stock types get rejected and types missing
+    # from the on-demand list are never auto-picked.
+    local contract="on-demand" avail_args=(availability)
+    if $SPOT; then contract="spot"; avail_args+=(--spot); fi
     if [[ -n "$INSTANCE_TYPE" ]]; then
         RUN_TYPE="$INSTANCE_TYPE"
         RUN_PRICE=""
@@ -247,11 +258,13 @@ resolve_provider_specs() {
             note "instance type: ${RUN_TYPE} at ${RUN_LOCATION} (as requested)" >&2
             return 0
         fi
-        RUN_LOCATION="$(verda availability | jq -r --arg t "$RUN_TYPE" \
+        RUN_LOCATION="$(verda "${avail_args[@]}" | jq -r --arg t "$RUN_TYPE" \
             '[.[] | select((.instance_types // []) | index($t)) | .location_code][0] // empty')" \
             || die "cannot list Verda availability (check credentials)"
         [[ -n "$RUN_LOCATION" ]] \
-            || die "instance type ${RUN_TYPE} is not in stock anywhere (see: ${VERDA_BIN} availability -o json)"
+            || die "instance type ${RUN_TYPE} is not in ${contract} stock anywhere (see: ${VERDA_BIN} ${avail_args[*]} -o json)
+  note: spot and on-demand stock are separate lists - check the one matching
+        your --spot flag (a type can be in stock in only one of them)"
         note "instance type: ${RUN_TYPE} at ${RUN_LOCATION} (as requested)" >&2
         return 0
     fi
@@ -260,7 +273,7 @@ resolve_provider_specs() {
     local types stock pick
     types="$(verda instance-types "$($GPU && echo --gpu || echo --cpu)")" \
         || die "cannot list Verda instance types (check credentials)"
-    stock="$(verda availability)" || die "cannot list Verda availability (check credentials)"
+    stock="$(verda "${avail_args[@]}")" || die "cannot list Verda availability (check credentials)"
     # Both docs are piped via stdin (jq -s slurps them): the catalog is too big
     # for jq's --argjson command line (E2BIG).
     pick="$({ printf '%s\n' "$types"; printf '%s\n' "$stock"; } | jq -rs \
@@ -290,16 +303,20 @@ resolve_provider_specs() {
     if [[ -z "$pick" ]]; then
         die "no in-stock Verda instance type matches cpu>=${CPU_COUNT}, mem>=${MEM_GB}
   catalog:     ${VERDA_BIN} instance-types $(if $GPU; then echo --gpu; else echo --cpu; fi) -o json
-  in stock at: ${VERDA_BIN} availability -o json
+  in stock at: ${VERDA_BIN} ${avail_args[*]} -o json
+  (spot and on-demand stock differ - ${contract} was checked)
   or pass --instance-type and/or --location explicitly"
     fi
     IFS=$'\t' read -r RUN_TYPE RUN_LOCATION RUN_PRICE <<<"$pick"
     note "instance type: ${RUN_TYPE} at ${RUN_LOCATION} (${RUN_PRICE}/h)" >&2
 }
 
-# Resolve the OS image slug for 'verda vm create --os'. Default: Ubuntu 24.04
-# with the newest CUDA version, without Jupyter/PyTorch extras (the default
-# image in the Verda console, see docs/verda-instance-setup.md).
+# Resolve the OS image slug for 'verda vm create --os'. Default: with --gpu,
+# Ubuntu 24.04 with the newest CUDA version available for the instance type
+# (the plain image, not the Docker variant, matching the default image in the
+# Verda console, see docs/verda-instance-setup.md); without --gpu, plain
+# Ubuntu 24.04 without CUDA (no GPU driver/toolkit needed). Jupyter/PyTorch/
+# conda extras are never picked. Override with --os.
 # The catalog names images by display name and slug (e.g. name "Ubuntu50GiB",
 # slug "ubuntu.cuda.13.4.open", details ["Ubuntu 24.04", "CUDA 13.4 Open"]),
 # so candidates are matched on their combined text. Override with --os.
@@ -312,7 +329,7 @@ resolve_image() {
     local images pick
     images="$(verda images --type "$RUN_TYPE")" \
         || die "cannot list Verda images (check credentials)"
-    pick="$(jq -r '
+    pick="$(jq -r --argjson want_gpu "$($GPU && echo 1 || echo 0)" '
         def cuda_ver:
             (capture("cuda[^0-9]*(?<maj>[0-9]+)[.](?<min>[0-9]+)")? // {maj: "0", min: "0"})
             | ((.maj | tonumber) * 1000 + (.min | tonumber));
@@ -322,8 +339,14 @@ resolve_image() {
           | select(($t | test("jupyter|pytorch|tensorflow|conda")) | not)
           | select($t | contains("ubuntu"))
           | {slug: .image_type,
+             # GPU: newest CUDA first (plain Ubuntu is the fallback when the
+             # type has no CUDA images); CPU: no CUDA. The plain image wins
+             # over its Docker variant whenever both exist.
              rank: [if ($t | contains("24.04")) then 0 else 1 end,
-                    (0 - ($t | cuda_ver))]} ]
+                    (if $want_gpu == 1
+                     then (0 - ($t | cuda_ver))
+                     else (if ($t | test("cuda")) then 1 else 0 end) end),
+                    (if ($t | test("docker")) then 1 else 0 end)]} ]
         | sort_by(.rank)
         | first | .slug // empty' <<<"$images")"
     if [[ -z "$pick" ]]; then
@@ -668,17 +691,34 @@ fi
 # ===== (9) GPU extras =====
 if $GPU; then
     step "advertising the provider GPU through Liqo"
-    # Liqo does not automatically advertise GPUs on the virtual node: patch the
-    # ResourceSlice and label the node so GPU pods can schedule onto it.
+    # Liqo does not automatically advertise GPUs on the virtual node. Since
+    # Liqo v1.x the advertised resources live in the VirtualNode's
+    # resourceQuota: the v0.x-era ResourceSlice patch no longer applies (the
+    # ResourceSlice is now only the authentication handshake) and the bare
+    # 'resourceslice' name even resolves to the unrelated Kubernetes DRA
+    # ResourceSlice instead of Liqo's. Patch the quota and label the node so
+    # GPU pods can schedule onto it.
     for _ in $(seq 1 24); do
-        kubectl get resourceslice "$CLUSTER_ID" -n "$TENANT_NS" >/dev/null 2>&1 && break
+        kubectl get virtualnode "$CLUSTER_ID" -n "$TENANT_NS" >/dev/null 2>&1 && break
         sleep 5
     done
-    kubectl get resourceslice "$CLUSTER_ID" -n "$TENANT_NS" >/dev/null 2>&1 \
-        || die "ResourceSlice $CLUSTER_ID not found in $TENANT_NS"
-    kubectl patch resourceslice "$CLUSTER_ID" -n "$TENANT_NS" --type=merge \
-        -p "{\"spec\":{\"resources\":{\"nvidia.com/gpu\":\"${GPU_COUNT}\"}}}"
+    kubectl get virtualnode "$CLUSTER_ID" -n "$TENANT_NS" >/dev/null 2>&1 \
+        || die "VirtualNode $CLUSTER_ID not found in $TENANT_NS"
+    kubectl patch virtualnode "$CLUSTER_ID" -n "$TENANT_NS" --type=merge \
+        -p "{\"spec\":{\"resourceQuota\":{\"hard\":{\"nvidia.com/gpu\":\"${GPU_COUNT}\"}}}}"
     kubectl label node "$CLUSTER_ID" nvidia.com/gpu=true --overwrite
+    # The virtual-kubelet propagates the quota to the node's allocatable with
+    # a short delay; wait for it so the setup ends in a verified state.
+    for _ in $(seq 1 12); do
+        kubectl get node "$CLUSTER_ID" -o jsonpath='{.status.allocatable}' \
+            | grep -q 'nvidia.com/gpu' && advertised=true && break
+        sleep 5
+    done
+    if ${advertised:-false}; then
+        note "${CLUSTER_ID} now advertises nvidia.com/gpu=${GPU_COUNT}"
+    else
+        die "node ${CLUSTER_ID} does not advertise nvidia.com/gpu after 60s (check the virtual-kubelet pod in $TENANT_NS)"
+    fi
 fi
 
 # ===== done =====
