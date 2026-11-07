@@ -8,9 +8,10 @@ set -euo pipefail
 # tools/ sources that file; environment variables and per-run CLI flags
 # still override it afterwards.
 #
-# Run this once per consumer (cPouta) instance. Re-running is safe: values
-# from an existing config are pre-filled, Enter accepts a shown default,
-# and the file is rewritten wholesale at the end.
+# Run this once per consumer (cPouta) instance. Re-running is safe: the file
+# is rewritten wholesale at the end, the core questions always ask against
+# the built-in defaults (Enter = documented default, e.g. MAX_PROVIDERS=1),
+# and developer settings keep their stored values.
 #
 # Usage:
 #   ./configure.sh [options]
@@ -91,9 +92,9 @@ ask_text() { # VAR prompt default   (empty default => a value is required)
     fi
     while true; do
         if [[ -z "${__default}" ]]; then
-            read -r -p "${C_Q}${__prompt}${C_RESET}: " a || die "no input (rc: $?)"
+            read -r -p "  ${C_Q}${__prompt}${C_RESET}: " a || die "no input (rc: $?)"
         else
-            read -r -p "${C_Q}${__prompt}${C_RESET} ${C_MARK}[default = ${__default}]${C_RESET}: " a || die "no input (rc: $?)"
+            read -r -p "  ${C_Q}${__prompt}${C_RESET} ${C_MARK}[default = ${__default}]${C_RESET}: " a || die "no input (rc: $?)"
         fi
         a="$(sanitize "$a")"
         if [[ -n "$a" ]]; then
@@ -129,7 +130,7 @@ ask_yn() { # VAR prompt default(true|false)
     fi
     if [[ "$__default" == true ]]; then hint="Y/n"; else hint="y/N"; fi
     while true; do
-        read -r -p "${C_Q}${__prompt}${C_RESET} ${C_MARK}[${hint}]${C_RESET}: " a || die "no input (rc: $?)"
+        read -r -p "  ${C_Q}${__prompt}${C_RESET} ${C_MARK}[${hint}]${C_RESET}: " a || die "no input (rc: $?)"
         case "${a,,}" in
             ""|"") printf -v "$__var" '%s' "$__default"; return 0 ;;
             y|yes) printf -v "$__var" true; return 0 ;;
@@ -197,8 +198,13 @@ mkdir -p "$(dirname "$CONFIG_FILE")" || die "cannot create $(dirname "$CONFIG_FI
 if [[ -f "$CONFIG_FILE" ]]; then
     # shellcheck source=/dev/null
     . "$CONFIG_FILE"
-    note "found existing config ${CONFIG_FILE} - keeping its values as defaults"
+    note "found existing config ${CONFIG_FILE} - regenerating it"
     echo
+    # Core questions are asked against the built-in defaults EVERY time:
+    # a previous run's answers must not come back as prompt defaults, so
+    # Enter always means the documented default (e.g. MAX_PROVIDERS=1).
+    CREATE_KIND="" CREATE_PRICING="" MONITOR_ENABLED="" MONITOR_IDLE_MINUTES=""
+    IDLE_ACTION="" MAX_PROVIDERS="" CONSUMER_INSTALL=""
 fi
 
 # defaults for everything the core questions do not cover =====
@@ -485,6 +491,6 @@ if [[ "$CONSUMER_INSTALL" == true ]]; then
     warn "chosen: the consumer (cPouta) platform install - its script is not wired up yet;"
     warn "see the OSS-MLOps Platform installation guide in the meantime."
 fi
-note "re-run tools/configure.sh any time to change answers (nothing is installed by it)."
+note "re-run tools/configure.sh any time to change answers."
 
 exit 0
