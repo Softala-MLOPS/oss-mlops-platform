@@ -23,6 +23,10 @@ set -euo pipefail
 #
 # Options:
 #   --with-mlflow       train step also logs to MLflow (tracking + MinIO)
+#   --gpu               GPU variant: the train step trains on the provider
+#                       GPU (requests one nvidia.com/gpu; needs a provider
+#                       provisioned with multicloud-setup.sh --gpu).
+#                       Mutually exclusive with --with-mlflow.
 #   --timeout-minutes N give up on the run after N minutes (default: 20)
 #   --virtual-node NAME Liqo virtual node in the consumer cluster
 #                       (default: cluster-b)
@@ -110,6 +114,7 @@ trap 'printf "%sERROR: quick demo failed at line %s%s\n" "$C_ERR" "${LINENO}" "$
 
 # ===== arguments =====
 WITH_MLFLOW=false
+GPU=false
 VIRTUAL_NODE="${VIRTUAL_NODE:-$VIRTUAL_NODE_DEFAULT}"
 PROVIDER_KUBECONFIG="${PROVIDER_KUBECONFIG:-$PROVIDER_KUBECONFIG_DEFAULT}"
 PYTHON_BASE="${PYTHON_BASE:-python3}"
@@ -120,6 +125,7 @@ while [[ $# -gt 0 ]]; do
         "")                   shift ;;
         -h|--help)            usage; exit 0 ;;
         --with-mlflow)        WITH_MLFLOW=true; PY_ARGS+=(--with-mlflow); shift ;;
+        --gpu)                GPU=true; PY_ARGS+=(--gpu); shift ;;
         --timeout-minutes)    PIPELINE_TIMEOUT_MINUTES="$2"; PY_ARGS+=(--timeout-minutes "$2"); shift 2 ;;
         --virtual-node)       VIRTUAL_NODE="$2"; shift 2 ;;
         --provider-vc)        PROVIDER_KUBECONFIG="$2"; shift 2 ;;
@@ -133,6 +139,13 @@ while [[ $# -gt 0 ]]; do
         *)                    die "unexpected argument: $1 (see --help)" ;;
     esac
 done
+
+# The GPU train step has no MLflow logging (see build_pipeline in
+# pipelines/quick_demo/pipeline.py); say so up front instead of failing in
+# submit_quick.
+if $GPU && $WITH_MLFLOW; then
+    die "--gpu and --with-mlflow are mutually exclusive (the GPU train step does not log to MLflow)"
+fi
 
 # ===== (1) preflight (consumer) =====
 step "checking prerequisites (consumer)"
@@ -152,6 +165,37 @@ Run the port-forward in another terminal first:
   kubectl port-forward svc/ml-pipeline-ui -n kubeflow 8080:80"
 fi
 note "KFP UI reachable at ${KFP_UI_URL}"
+
+# The GPU train step requests one nvidia.com/gpu extended resource. Without a
+# GPU advertised on the virtual node the run would sit in Pending until the
+# timeout, so fail fast here with the fix instead.
+if $GPU; then
+    kubectl get node "${VIRTUAL_NODE}" >/dev/null 2>&1 \
+        || die "virtual node ${VIRTUAL_NODE} not found - peering is down (run tools/multicloud-setup.sh --gpu)"
+    GPU_AVAILABLE="$(kubectl get node "${VIRTUAL_NODE}" \
+        -o jsonpath='{.status.allocatable.nvidia\.com/gpu}' 2>/dev/null || true)"
+    if [[ -z "$GPU_AVAILABLE" || "$GPU_AVAILABLE" == "0" ]]; then
+        die "virtual node ${VIRTUAL_NODE} advertises no nvidia.com/gpu - the GPU step would hang in Pending.
+Provision the provider with 'multicloud-setup.sh --gpu' (see docs/quick-demo.md, GPU variant)."
+    fi
+    note "virtual node ${VIRTUAL_NODE} advertises nvidia.com/gpu=${GPU_AVAILABLE}"
+    # Liqo's ShadowPod webhook does not free the peering quota for finished
+    # pods (liqo issue #3137): after a --gpu run its Succeeded/Failed pods
+    # keep the nvidia.com/gpu quota used and the next run's train step is
+    # rejected with "peering nvidia.com/gpu quota usage exceeded". Delete the
+    # finished pods of earlier quick-demo runs before submitting (look at
+    # their logs in the KFP UI first if you still need them).
+    STALE_PODS="$(kubectl get pods -n kubeflow -o json 2>/dev/null \
+        | jq -r '.items[]
+            | select(.metadata.name | startswith("quick-demo-pipeline-"))
+            | select(.status.phase == "Succeeded" or .status.phase == "Failed")
+            | .metadata.name' || true)"
+    if [[ -n "$STALE_PODS" ]]; then
+        note "deleting $(wc -l <<<"$STALE_PODS") finished pod(s) of earlier quick-demo runs to free the GPU quota"
+        xargs -r kubectl delete pod -n kubeflow --ignore-not-found <<<"$STALE_PODS" >/dev/null
+        sleep 15  # shadowpod deletion cascades asynchronously before the quota frees
+    fi
+fi
 
 # ===== (2) python environment =====
 # submit_quick only needs kfp 1.8.x locally (the components run in-cluster).

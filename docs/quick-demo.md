@@ -50,6 +50,7 @@ From the consumer VM:
 ```sh
 ./tools/run-quick-demo.sh                # fast variant, no MLflow
 ./tools/run-quick-demo.sh --with-mlflow  # train step also logs to MLflow/MinIO
+./tools/run-quick-demo.sh --gpu          # train step trains on the provider GPU
 ./tools/run-quick-demo.sh --help         # all options (data URL, run name, ...)
 ```
 
@@ -110,11 +111,66 @@ chosen on purpose, so the disclaimer would only bury the useful output.
   params/metrics/model to the tracking server via MinIO, like the full demo
   pipeline - use it to test MLflow connectivity from both clusters as well.
 
+## GPU variant: training on the provider GPU
+
+`--gpu` swaps `train_light` for `train_gpu`, which fits the same ElasticNet
+model with PyTorch **on the provider's GPU** (a real CUDA workload - the log
+shows `Training on GPU: <device name>` and the loss decreasing).
+
+The step requests one GPU as a Kubernetes
+[extended resource](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/#extended-resources)
+(`set_gpu_limit("1")` -> `nvidia.com/gpu: 1`). The consumer has no GPU, so the
+request also pins the train pod to the virtual node.
+
+The step also runs with `runtimeClassName: nvidia`: without it the provider's
+container runtime does not inject the driver libraries and torch cannot see
+the GPU (verified on k3s). `submit_quick.py` injects this into the compiled
+workflow and `multicloud-setup.sh --gpu` creates the `RuntimeClass` stub the
+consumer's API server requires.
+
+The image is pinned to `pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime`. The GPU
+must be in the image's compiled arch list: the older 2.4.x/cuda12.1 image has
+no Blackwell (sm_120) kernels and fails at the first kernel launch. 2.7.1
+covers sm_90 (H100) and sm_120.
+
+Needs a provider from [`multicloud-setup.sh --gpu`](../tools/multicloud-setup.sh).
+The script checks the virtual node advertises `nvidia.com/gpu` before
+submitting and fails fast with the fix - without it the pod would just stay
+`Pending`. `--gpu` and `--with-mlflow` are mutually exclusive.
+
+Expected: `train-gpu` shows `OFFLOADED` on `cluster-b` in the placement report.
+
+Troubleshooting:
+
+- pod `Pending`, events show `FailedReflection ... quota limit not found for
+  this peering`: the peering quota was negotiated without a GPU. It must list
+  `nvidia.com/gpu` (the provider's ShadowPod webhook rejects pods asking for
+  resources outside the quota). `multicloud-setup.sh --gpu` requests it at
+  peering time; on an existing peering, re-run the setup script - its GPU
+  step patches the quota `ResourceSlice`.
+- `peering nvidia.com/gpu quota usage exceeded - free 0` on the train pod:
+  finished pods of a previous run still hold the quota - Liqo's ShadowPod
+  webhook does not free it for Succeeded/Failed pods.
+  `run-quick-demo.sh --gpu` deletes finished quick-demo pods before
+  submitting; by hand: `kubectl delete pod -n kubeflow <name>`.
+- `CUDA error: no kernel image is available for execution on the device`:
+  the GPU is newer than the PyTorch build's compiled archs (Blackwell sm_120
+  with an old cuda12.1 image). Use a cu128 build; the pinned 2.7.1 image
+  covers sm_90 and sm_120.
+- pod `Pending` with `Insufficient nvidia.com/gpu`: the virtual node doesn't
+  advertise the GPU. Check
+  `kubectl get node cluster-b -o jsonpath='{.status.allocatable.nvidia\.com/gpu}'`.
+- `CUDA is not available inside this pod`: the GPU was allocated, but the nvidia
+  container runtime didn't inject the driver libraries. The pipeline sets
+  `runtimeClassName: nvidia` on the train pod to prevent this; for hand-written
+  pods on k3s do the same (and create a `RuntimeClass` of that name on the
+  consumer).
+
 ## Files
 
 - [`pipelines/quick_demo/components.py`](../pipelines/quick_demo/components.py)
   (pull_data / preprocess mirror `workPouta`'s components; train_light /
-  train_light_mlflow are the two train variants)
+  train_light_mlflow / train_gpu are the three train variants)
 - [`pipelines/quick_demo/pipeline.py`](../pipelines/quick_demo/pipeline.py)
   (the 3-step pipeline)
 - [`pipelines/quick_demo/args.py`](../pipelines/quick_demo/args.py)
