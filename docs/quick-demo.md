@@ -113,58 +113,46 @@ chosen on purpose, so the disclaimer would only bury the useful output.
 
 ## GPU variant: training on the provider GPU
 
-`--gpu` swaps `train_light` for `train_gpu`, which fits the same ElasticNet
-model with PyTorch **on the provider's GPU** (a real CUDA workload - the log
-shows `Training on GPU: <device name>` and the loss decreasing).
+`--gpu` runs the train step on the provider's GPU instead of the CPU:
 
-The step requests one GPU as a Kubernetes
-[extended resource](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/#extended-resources)
-(`set_gpu_limit("1")` -> `nvidia.com/gpu: 1`). The consumer has no GPU, so the
-request also pins the train pod to the virtual node.
+```sh
+./tools/run-quick-demo.sh --gpu
+```
 
-The step also runs with `runtimeClassName: nvidia`: without it the provider's
-container runtime does not inject the driver libraries and torch cannot see
-the GPU (verified on k3s). `submit_quick.py` injects this into the compiled
-workflow and `multicloud-setup.sh --gpu` creates the `RuntimeClass` stub the
-consumer's API server requires.
+It needs a provider set up with `multicloud-setup.sh --gpu`, and cannot be
+combined with `--with-mlflow`.
 
-The image is pinned to `pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime`. The GPU
-must be in the image's compiled arch list: the older 2.4.x/cuda12.1 image has
-no Blackwell (sm_120) kernels and fails at the first kernel launch. 2.7.1
-covers sm_90 (H100) and sm_120.
+What changes:
 
-Needs a provider from [`multicloud-setup.sh --gpu`](../tools/multicloud-setup.sh).
-The script checks the virtual node advertises `nvidia.com/gpu` before
-submitting and fails fast with the fix - without it the pod would just stay
-`Pending`. `--gpu` and `--with-mlflow` are mutually exclusive.
+- The train step uses PyTorch/CUDA instead of scikit-learn. Same model, same
+data, same metrics, so the results are comparable.
+- The pod asks for one GPU (`nvidia.com/gpu: 1`). The consumer has no GPU, so
+this request also places the pod on the provider's virtual node.
+- The pod runs with `runtimeClassName: nvidia`, so the provider injects the
+NVIDIA driver.
 
-Expected: `train-gpu` shows `OFFLOADED` on `cluster-b` in the placement report.
+Expected: the `train-gpu` log shows `Training on GPU: <device name>` and the
+loss going down. The placement report shows `train-gpu` as `OFFLOADED`.
+
+The image is `pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime`. It covers GPUs
+from `sm_75` to `sm_120` (A100, A6000, H100, H200, B200, RTX PRO 6000). Older
+or newer GPUs (V100, L40S, RTX 6000 Ada, B300/GB300) fail with a clear error;
+use a newer CUDA image for those.
+
+> **NOTE:** The GPU demo should be fixed to always work with the defaults using
+any GPU, but the current CUDA defaults provided by Verda etc. just happen to 
+mismatch a bit with the PyTorch version depending on the GPU. Small fix, but 
+annoying!
 
 Troubleshooting:
 
-- pod `Pending`, events show `FailedReflection ... quota limit not found for
-  this peering`: the peering quota was negotiated without a GPU. It must list
-  `nvidia.com/gpu` (the provider's ShadowPod webhook rejects pods asking for
-  resources outside the quota). `multicloud-setup.sh --gpu` requests it at
-  peering time; on an existing peering, re-run the setup script - its GPU
-  step patches the quota `ResourceSlice`.
-- `peering nvidia.com/gpu quota usage exceeded - free 0` on the train pod:
-  finished pods of a previous run still hold the quota - Liqo's ShadowPod
-  webhook does not free it for Succeeded/Failed pods.
-  `run-quick-demo.sh --gpu` deletes finished quick-demo pods before
-  submitting; by hand: `kubectl delete pod -n kubeflow <name>`.
-- `CUDA error: no kernel image is available for execution on the device`:
-  the GPU is newer than the PyTorch build's compiled archs (Blackwell sm_120
-  with an old cuda12.1 image). Use a cu128 build; the pinned 2.7.1 image
-  covers sm_90 and sm_120.
-- pod `Pending` with `Insufficient nvidia.com/gpu`: the virtual node doesn't
-  advertise the GPU. Check
-  `kubectl get node cluster-b -o jsonpath='{.status.allocatable.nvidia\.com/gpu}'`.
-- `CUDA is not available inside this pod`: the GPU was allocated, but the nvidia
-  container runtime didn't inject the driver libraries. The pipeline sets
-  `runtimeClassName: nvidia` on the train pod to prevent this; for hand-written
-  pods on k3s do the same (and create a `RuntimeClass` of that name on the
-  consumer).
+- Pod stays `Pending` with `FailedReflection ... quota limit not found`: the
+  peering quota has no GPU. Re-run `multicloud-setup.sh --gpu`.
+- Pod stays `Pending` with `quota usage exceeded - free 0`: finished pods from
+  an earlier run still hold the GPU. `run-quick-demo.sh --gpu` deletes them
+  automatically; by hand: `kubectl delete pod -n kubeflow <name>`.
+- `CUDA error: no kernel image is available`: the GPU is newer than the
+  PyTorch image. Use a newer CUDA image.
 
 ## Files
 
