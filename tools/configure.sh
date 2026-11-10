@@ -204,7 +204,7 @@ if [[ -f "$CONFIG_FILE" ]]; then
     # a previous run's answers must not come back as prompt defaults, so
     # Enter always means the documented default (e.g. MAX_PROVIDERS=1).
     CREATE_KIND="" CREATE_PRICING="" MONITOR_ENABLED="" MONITOR_IDLE_MINUTES=""
-    IDLE_ACTION="" MAX_PROVIDERS="" CONSUMER_INSTALL=""
+    IDLE_ACTION="" MAX_PROVIDERS="" CONSUMER_INSTALL="" AUTO_CREATE=""
 fi
 
 # defaults for everything the core questions do not cover =====
@@ -241,6 +241,15 @@ DATASET_URL="${DATASET_URL:-http://archive.ics.uci.edu/ml/machine-learning-datab
 DATASET_TARGET="${DATASET_TARGET:-quality}"
 MONITOR_CHECK_INTERVAL_SEC="${MONITOR_CHECK_INTERVAL_SEC:-15}"
 
+# --- provider manager (tools/multicloud-manager.sh, tools/mcctl.sh) ---
+AUTO_CREATE="${AUTO_CREATE:-true}"
+DEMAND_GRACE_SEC="${DEMAND_GRACE_SEC:-60}"
+STABILIZE_SEC="${STABILIZE_SEC:-120}"
+TEARDOWN_COOLDOWN_SEC="${TEARDOWN_COOLDOWN_SEC:-30}"
+END_ACTION="${END_ACTION:-ask}"
+TICK_INTERVAL_SEC="${TICK_INTERVAL_SEC:-30}"
+STATE_DIR="${STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/mlops-multicloud}"
+
 # core questions =====
 
 echo
@@ -250,15 +259,24 @@ note "run this once per consumer (cPouta) instance; Enter accepts any [default]"
 echo
 
 # Numbered core questions so they stay easy to tell apart from notes/warnings.
-ask_choice CREATE_KIND "(1/5) What kind of provider instances should be created?" "" \
+ask_choice CREATE_KIND "(1/6) What kind of provider instances should be created?" "" \
     gpu "GPU accelerator provider (hackathon / real workloads; also installs the NVIDIA toolkit)" \
     cpu "CPU provider (cheap all-purpose / for testing)"
 
-ask_choice CREATE_PRICING "(2/5) How should provider VMs be billed?" "" \
+ask_choice CREATE_PRICING "(2/6) How should provider VMs be billed?" "" \
     on-demand "reliable; billed for as long as it exists ${C_HEAD}(recommended)${C_RESET}" \
     spot "cheapest; evictable instances (short tests only)"
 
-ask_yn MONITOR_ENABLED "(3/5) Run the idle monitor (auto-teardown when there is no activity)?" \
+ask_yn AUTO_CREATE "(3/6) If jobs stay pending (demand), activate the provider automatically? (jobs never influence WHAT is created - only this config does; false = manual 'mcctl demand' only)" \
+    true
+if [[ "$AUTO_CREATE" == true ]]; then
+    note "demands that the created provider cannot serve are suppressed automatically"
+    note "('tools/mcctl.sh demand clear' resets them); a teardown cooldown applies after teardown"
+else
+    note "manual-only: nothing activates a provider unless 'tools/mcctl.sh demand' is used"
+fi
+
+ask_yn MONITOR_ENABLED "(4/6) Run the idle teardown (VM comes down when the provider has no activity)?" \
     "${MONITOR_ENABLED:-true}"
 if [[ "$MONITOR_ENABLED" == true ]]; then
     ask_num MONITOR_IDLE_MINUTES "Idle minutes before acting" \
@@ -272,14 +290,14 @@ else
     IDLE_ACTION="${IDLE_ACTION:-delete-vm}"
 fi
 
-ask_num MAX_PROVIDERS "(4/5) How many provider VMs may exist at the same time" \
+ask_num MAX_PROVIDERS "(5/6) How many provider VMs may exist at the same time" \
     "${MAX_PROVIDERS:-1}" 1
 if (( MAX_PROVIDERS > 1 )); then
     warn "MAX_PROVIDERS=${MAX_PROVIDERS}: running several providers at once is not supported yet;"
     warn "the current scripts peer exactly one provider VM (the limit is enforced later)."
 fi
 
-ask_yn CONSUMER_INSTALL "(5/5) Run the consumer (cPouta) platform install after this?" \
+ask_yn CONSUMER_INSTALL "(6/6) Run the consumer (cPouta) platform install after this?" \
     "${CONSUMER_INSTALL:-false}"
 if [[ "$CONSUMER_INSTALL" == true ]]; then
     note "the consumer install script does not exist yet - the choice is stored in the"
@@ -333,6 +351,23 @@ if $ADVANCED && ! $NONINTERACTIVE; then
     ask_text DATASET_TARGET "Demo dataset target column" "$DATASET_TARGET"
     ask_num MONITOR_CHECK_INTERVAL_SEC "Idle monitor check interval (seconds)" \
         "$MONITOR_CHECK_INTERVAL_SEC" 1
+    echo
+    echo "${C_HEAD}--- provider manager timing (tools/multicloud-manager.sh) ---${C_RESET}"
+    ask_num DEMAND_GRACE_SEC "Sustained job demand before the provider activates (seconds)" \
+        "$DEMAND_GRACE_SEC" 1
+    ask_num STABILIZE_SEC "Wait after an activation before unserved demand is suppressed (seconds)" \
+        "$STABILIZE_SEC" 1
+    ask_num TEARDOWN_COOLDOWN_SEC "Pause auto-activation after a teardown (seconds)" \
+        "$TEARDOWN_COOLDOWN_SEC" 1
+    ask_num TICK_INTERVAL_SEC "Manager poll interval (seconds)" \
+        "$TICK_INTERVAL_SEC" 1
+    ask_choice END_ACTION "Final action when the manager is stopped (mcctl stop)" \
+        "${END_ACTION:-ask}" \
+        delete-vm "unpeer + DELETE the VM and volumes - billing stops ${C_HEAD}(recommended)${C_RESET}" \
+        power-off "unpeer + power the VM off (it keeps billing)" \
+        unpeer-only "only unpeer; the VM stays running and billing" \
+        ask "ask interactively at stop time" \
+        nothing "leave the VM exactly as it is"
 fi
 
 # fall back to plain assignment when the advanced prompt path was skipped
@@ -346,10 +381,13 @@ case "$IDLE_ACTION"   in delete-vm|power-off|unpeer-only) ;; *) die "IDLE_ACTION
 case "$OFFLOAD_ISTIO" in auto|always|never) ;; *) die "OFFLOAD_ISTIO must be auto, always or never" ;; esac
 case "$MONITOR_ENABLED" in true|false) ;; *) die "MONITOR_ENABLED must be true or false" ;; esac
 case "$CONSUMER_INSTALL" in true|false) ;; *) die "CONSUMER_INSTALL must be true or false" ;; esac
+case "$AUTO_CREATE" in true|false) ;; *) die "AUTO_CREATE must be true or false" ;; esac
+case "$END_ACTION" in delete-vm|power-off|unpeer-only|ask|nothing) ;; *) die "END_ACTION must be delete-vm, power-off, unpeer-only, ask or nothing" ;; esac
 
 for __numvar in MAX_PROVIDERS OS_VOLUME_SIZE CPU_COUNT MEM_GB GPU_COUNT \
                 BOOTSTRAP_TIMEOUT PEER_TIMEOUT VM_READY_WAIT PROVIDER_SSH_WAIT \
-                MONITOR_IDLE_MINUTES PIPELINE_TIMEOUT_MINUTES MONITOR_CHECK_INTERVAL_SEC; do
+                MONITOR_IDLE_MINUTES PIPELINE_TIMEOUT_MINUTES MONITOR_CHECK_INTERVAL_SEC \
+                DEMAND_GRACE_SEC STABILIZE_SEC TEARDOWN_COOLDOWN_SEC TICK_INTERVAL_SEC; do
     __val=${!__numvar}
     [[ "$__val" =~ ^[0-9]+$ ]] || die "${__numvar} must be a whole number (got '${__val}')"
 done
@@ -395,6 +433,7 @@ if [[ "$MONITOR_ENABLED" == true ]]; then
     sumline "MONITOR_IDLE_MINUTES" "$MONITOR_IDLE_MINUTES"
     sumline "IDLE_ACTION" "$IDLE_ACTION"
 fi
+sumline "AUTO_CREATE" "$AUTO_CREATE"
 sumline "MAX_PROVIDERS" "$MAX_PROVIDERS"
 sumline "CONSUMER_INSTALL" "$CONSUMER_INSTALL"
 sumline "config file" "$CONFIG_FILE"
@@ -430,7 +469,8 @@ tmp_conf="$CONFIG_FILE.tmp.$$"
     printf '# --- core: organizer answers (tools/configure.sh) ---\n'
     kv CREATE_KIND "$CREATE_KIND" "gpu | cpu - instance kind of newly created provider VMs"
     kv CREATE_PRICING "$CREATE_PRICING" "on-demand | spot - billing of new provider VMs"
-    kv MONITOR_ENABLED "$MONITOR_ENABLED" "auto-start the idle monitor (connection script)"
+    kv AUTO_CREATE "$AUTO_CREATE" "pending jobs (demand) may auto-activate; false = manual-only via mcctl demand"
+    kv MONITOR_ENABLED "$MONITOR_ENABLED" "auto-start the idle teardown (VM stops on inactivity)"
     kv MONITOR_IDLE_MINUTES "$MONITOR_IDLE_MINUTES" "idle minutes before the after-idle action"
     kv IDLE_ACTION "$IDLE_ACTION" "delete-vm | power-off | unpeer-only"
     kv MAX_PROVIDERS "$MAX_PROVIDERS" "hard limit of concurrently existing provider VMs"
@@ -480,6 +520,14 @@ tmp_conf="$CONFIG_FILE.tmp.$$"
     printf '\n'
     printf '# --- idle monitor (tools/monitor-verda-activity.sh) ---\n'
     kv MONITOR_CHECK_INTERVAL_SEC "$MONITOR_CHECK_INTERVAL_SEC" "poll interval"
+    printf '\n'
+    printf '# --- provider manager (tools/multicloud-manager.sh + tools/mcctl.sh) ---\n'
+    kv DEMAND_GRACE_SEC "$DEMAND_GRACE_SEC" "sustained job demand before the provider activates (seconds)"
+    kv STABILIZE_SEC "$STABILIZE_SEC" "wait after an activation before unserved demand is suppressed (seconds)"
+    kv TEARDOWN_COOLDOWN_SEC "$TEARDOWN_COOLDOWN_SEC" "pause auto-activation after any teardown (seconds)"
+    kv END_ACTION "$END_ACTION" "delete-vm | power-off | unpeer-only | ask | nothing (mcctl stop)"
+    kv TICK_INTERVAL_SEC "$TICK_INTERVAL_SEC" "manager poll interval (seconds)"
+    kv STATE_DIR "$STATE_DIR" "manager state/spool/log directory (default: ~/.local/state/mlops-multicloud)"
 } > "$tmp_conf"
 
 mv "$tmp_conf" "$CONFIG_FILE"
