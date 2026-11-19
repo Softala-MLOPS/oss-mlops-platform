@@ -26,7 +26,9 @@ set -euo pipefail
 #
 # Secrets are never written to the config: Verda API credentials live via
 # 'verda auth login' or VERDA_CLIENT_ID / VERDA_CLIENT_SECRET.
-# The script only writes files; it installs nothing and calls no tool.
+# The script only writes files itself. With CONSUMER_INSTALL=true it then
+# activates the local consumer installation (tools/consumer-setup.sh), which
+# installs/updates jq, the Verda CLI, liqoctl and Liqo on this machine.
 # ===========================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -213,6 +215,7 @@ PROVIDER_CLUSTER_ID="${PROVIDER_CLUSTER_ID:-cluster-b}"
 PROVIDER_HOSTNAME="${PROVIDER_HOSTNAME:-cluster-b}"
 CONSUMER_CLUSTER_ID="${CONSUMER_CLUSTER_ID:-kind-mlops-platform}"
 LIQO_VERSION="${LIQO_VERSION:-v1.2.0}"
+CONSUMER_INSTALL_SCRIPT="${CONSUMER_INSTALL_SCRIPT:-${SCRIPT_DIR}/consumer-setup.sh}"
 PROVIDER_KUBECONFIG="${PROVIDER_KUBECONFIG:-${HOME}/cluster-b.yaml}"
 GPU_COUNT="${GPU_COUNT:-1}"
 SSH_PUBLIC_KEY_FILE="${SSH_PUBLIC_KEY_FILE:-}"
@@ -297,12 +300,13 @@ if (( MAX_PROVIDERS > 1 )); then
     warn "the current scripts peer exactly one provider VM (the limit is enforced later)."
 fi
 
-ask_yn CONSUMER_INSTALL "(6/6) Run the consumer (cPouta) platform install after this?" \
+ask_yn CONSUMER_INSTALL "(6/6) Run the local consumer (cPouta) installation after this? (jq + Verda CLI + liqoctl + Liqo)" \
     "${CONSUMER_INSTALL:-false}"
 if [[ "$CONSUMER_INSTALL" == true ]]; then
-    note "the consumer install script does not exist yet - the choice is stored in the"
-    note "config for it; meanwhile see the OSS-MLOps Platform installation guide:"
-    note "https://github.com/OSS-MLOPS-PLATFORM/oss-mlops-platform/blob/main/tools/CLI-tool/Installations%2C%20setups%20and%20usage.md"
+    note "the local installation will run at the end of this wizard:"
+    note "  ${C_VAL}${CONSUMER_INSTALL_SCRIPT}${C_RESET}"
+    note "it installs/updates jq, the Verda CLI and liqoctl, then Liqo on the consumer"
+    note "cluster; it is also safe to run later by hand."
 fi
 
 # advanced questions (only with --advanced) =====
@@ -436,6 +440,9 @@ fi
 sumline "AUTO_CREATE" "$AUTO_CREATE"
 sumline "MAX_PROVIDERS" "$MAX_PROVIDERS"
 sumline "CONSUMER_INSTALL" "$CONSUMER_INSTALL"
+if [[ "$CONSUMER_INSTALL" == true ]]; then
+    sumline "local install script" "$CONSUMER_INSTALL_SCRIPT"
+fi
 sumline "config file" "$CONFIG_FILE"
 echo
 
@@ -474,13 +481,14 @@ tmp_conf="$CONFIG_FILE.tmp.$$"
     kv MONITOR_IDLE_MINUTES "$MONITOR_IDLE_MINUTES" "idle minutes before the after-idle action"
     kv IDLE_ACTION "$IDLE_ACTION" "delete-vm | power-off | unpeer-only"
     kv MAX_PROVIDERS "$MAX_PROVIDERS" "hard limit of concurrently existing provider VMs"
-    kv CONSUMER_INSTALL "$CONSUMER_INSTALL" "run the consumer (cPouta) install once configured"
+    kv CONSUMER_INSTALL "$CONSUMER_INSTALL" "run the local consumer (cPouta) installation from configure.sh"
     printf '\n'
     printf '# --- clusters ---\n'
     kv PROVIDER_CLUSTER_ID "$PROVIDER_CLUSTER_ID" "Liqo cluster-id of the provider"
     kv PROVIDER_HOSTNAME "$PROVIDER_HOSTNAME" "Verda instance hostname (reused on re-runs)"
     kv CONSUMER_CLUSTER_ID "$CONSUMER_CLUSTER_ID" "Liqo cluster-id of this consumer"
     kv LIQO_VERSION "$LIQO_VERSION"
+    kv CONSUMER_INSTALL_SCRIPT "$CONSUMER_INSTALL_SCRIPT" "local installation script (consumer, cPouta)"
     kv PROVIDER_KUBECONFIG "$PROVIDER_KUBECONFIG" "where the provider kubeconfig is stored"
     printf '\n'
     printf '# --- offloading ---\n'
@@ -536,8 +544,16 @@ log "config written to ${C_VAL}${CONFIG_FILE}${C_RESET}"
 
 echo
 if [[ "$CONSUMER_INSTALL" == true ]]; then
-    warn "chosen: the consumer (cPouta) platform install - its script is not wired up yet;"
-    warn "see the OSS-MLOps Platform installation guide in the meantime."
+    [[ -f "$CONSUMER_INSTALL_SCRIPT" ]] \
+        || die "local consumer install script not found: $CONSUMER_INSTALL_SCRIPT"
+    log "activating the local consumer (cPouta) installation..."
+    if ! MLOPS_MULTICLOUD_CONFIG="$CONFIG_FILE" bash "$CONSUMER_INSTALL_SCRIPT"; then
+        die "local consumer installation failed (see the output above); fix the error and re-run:
+  MLOPS_MULTICLOUD_CONFIG='$CONFIG_FILE' bash '$CONSUMER_INSTALL_SCRIPT'"
+    fi
+    note "local consumer installation complete"
+else
+    note "local installation not requested; run tools/consumer-setup.sh before the setup scripts."
 fi
 note "re-run tools/configure.sh any time to change answers."
 

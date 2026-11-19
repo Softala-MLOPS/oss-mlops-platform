@@ -78,7 +78,7 @@ usage() {
 }
 
 spool_send() {
-    command -v jq >/dev/null 2>&1 || die "'jq' not found"
+    command -v jq >/dev/null 2>&1 || die "'jq' not found (install it with: tools/consumer-setup.sh)"
     mkdir -p "$SPOOL_DIR" || die "cannot create $SPOOL_DIR"
     printf '%s\n' "$*" > "${SPOOL_DIR}/$(date +%s)-$$.cmd"
     echo "queued command: $*"
@@ -96,7 +96,7 @@ manager_running() {
 
 show_status() {
     [[ -s "$STATE_FILE" ]] || die "no state file at $STATE_FILE (the manager has never been started on this machine; see 'mcctl.sh start')"
-    command -v jq >/dev/null 2>&1 || die "'jq' not found"
+    command -v jq >/dev/null 2>&1 || die "'jq' not found (install it with: tools/consumer-setup.sh)"
 
     local state since note stopping nowts
     state="$(jq -r '.state // "?"' "$STATE_FILE")"
@@ -163,6 +163,37 @@ show_status() {
         printf '              detail: hostname=%s verda-status=%s\n' "$vmhost" "${vm_status:--}"
     fi
 
+    # 2b) problems - the thing a user cannot afford to miss
+    local fails err err_at alog
+    fails="$(jq -r '.activation_failures // 0' "$STATE_FILE")"
+    err="$(jq -r '.last_activation_error // ""' "$STATE_FILE")"
+    err_at="$(jq -r '.last_error_at // 0' "$STATE_FILE")"
+    alog="$(jq -r '.activation_log // ""' "$STATE_FILE")"
+    local how_long_ago=""
+    if [[ "$err_at" =~ ^[0-9]+$ && "$err_at" != "0" ]]; then
+        how_long_ago=", last failure $(fmt_secs "$(( nowts - err_at ))") ago"
+    fi
+    if [[ "$fails" =~ ^[0-9]+$ && "$fails" != "0" ]]; then
+        echo "problem:      ACTIVATION IS NOT WORKING - $fails failed attempt(s)$how_long_ago"
+        if [[ -n "$err" ]]; then
+            echo "              reason: $err"
+        fi
+        if [[ -n "$alog" ]]; then
+            echo "              full setup output: cat $alog   (or: mcctl.sh log)"
+        fi
+        if [[ "$state" == "READY" ]]; then
+            echo "              (activating succeeded later - resolved)"
+        elif [[ "$state" == "ACTIVATING" ]]; then
+            echo "              (a new activation attempt is currently running)"
+        fi
+    elif [[ -n "$err" && "$state" != "READY" && "$state" != "BUSY" ]]; then
+        echo "problem:      recent activation problem (state: $state$how_long_ago)"
+        echo "              last reason: $err"
+        if [[ -n "$alog" ]]; then
+            echo "              full setup output: cat $alog   (or: mcctl.sh log)"
+        fi
+    fi
+
     # 3) operator-visible extras (idle/billing, cooldown)
     if [[ "$state" == "READY" || "$state" == "DORMANT" || "$state" == "BUSY" ]]; then
         local idle idle_s
@@ -195,6 +226,26 @@ show_status() {
         then "  suppressed  \(.id)  (\(.suppressed_reason))"
         elif .activated_vm != null then "  served      \(.id)  (by \(.activated_vm))"
         else "  waiting     \(.id)" end' "$STATE_FILE"
+
+    # 4b) live demand check - what the manager's detector sees right now
+    #     (same rule as the manager: Pending pods with the Unschedulable
+    #     condition in the offloaded namespaces)
+    if command -v kubectl >/dev/null 2>&1 && kubectl get nodes >/dev/null 2>&1; then
+        local visible ns
+        visible=""
+        for ns in ${OFFLOAD_NAMESPACES:-kubeflow mlflow}; do
+            visible+="$(kubectl get pods -n "$ns" -o json 2>/dev/null \
+                | jq -r '.items[]? | select(.status.phase == "Pending") | select([(.status.conditions // [])[]? | select(.type == "PodScheduled" and .reason == "Unschedulable")] | length > 0) | "\(.metadata.namespace)/\(.metadata.name)"' 2>/dev/null || true)"
+        done
+        if [[ -n "$visible" ]]; then
+            printf 'demand check: detected right now (in %s):\n' "${OFFLOAD_NAMESPACES:-kubeflow mlflow}"
+            printf '%s\n' "$visible" | sort -u | head -n 5 | sed 's/^/              /'
+        else
+            printf 'demand check: no Pending+unschedulable pod detected in '"'"'%s'"'"' (that is what auto-activation waits for; '"'"'mcctl.sh demand'"'"' forces activation regardless)\n' "${OFFLOAD_NAMESPACES:-kubeflow mlflow}"
+        fi
+    else
+        echo "demand check: skipped (kubectl not found or consumer cluster unreachable)"
+    fi
 
     # 5) note (skip the old "final action:" leftovers and empty ones)
     if [[ -n "$note" && "$note" != "final action: "* ]]; then

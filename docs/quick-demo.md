@@ -25,12 +25,16 @@ peered.
 
 ## What you need (consumer VM, cPouta)
 
-- `kubectl`, `curl`, `jq`
+- `kubectl`, `curl`, `jq` (`jq` is installed by
+  [tools/consumer-setup.sh](../tools/consumer-setup.sh) as part of the local
+  consumer installation)
 - Python 3 with `kfp 1.8.22` (the script reuses the interpreter when it
   already has it, otherwise it creates a cached venv in
   `<repo>/.venv-quick-demo`); the version is pinned on purpose: kfp 1.8.23+
   removed the `kfp.v2` subpackage that the component code (and the rest of
-  `workPouta`) imports, so a looser `~=` pin would break on fresh installs
+  `workPouta`) imports, so a looser `~=` pin would break on fresh installs.
+  This environment is demo-specific and is intentionally created lazily here,
+  not by `consumer-setup.sh`.
 - A consumer cluster with Kubeflow and, for the submission, an active
   port-forward:
 
@@ -38,8 +42,9 @@ peered.
   kubectl port-forward svc/ml-pipeline-ui -n kubeflow 8080:80
   ```
 
-- Peered cluster (set up once with [tools/multicloud-setup.sh](../tools/multicloud-setup.sh)):
-  the Liqo virtual node (`cluster-b` by default) must show up in
+- Peered cluster (set up once with [tools/consumer-setup.sh](../tools/consumer-setup.sh) and
+  [tools/multicloud-setup.sh](../tools/multicloud-setup.sh)): the Liqo
+  virtual node (`cluster-b` by default) must show up in
   `kubectl get nodes`, and the `kubeflow` namespace must be offloaded - the
   setup script does both.
 

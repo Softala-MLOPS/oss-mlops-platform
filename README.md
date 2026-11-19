@@ -22,6 +22,7 @@ The above script bundles together manual steps that were in use previously. A gu
 ## Tools
 
 [configure.sh](tools/configure.sh) (one-time organizer configuration wizard)  
+[consumer-setup.sh](tools/consumer-setup.sh) (local consumer/cPouta install: jq, Verda CLI, liqoctl + Liqo)\
 [multicloud-setup.sh](tools/multicloud-setup.sh) (easy Verda cluster + peering setup)  
 [liqo-cleanup.sh](tools/liqo-cleanup.sh) (peering cleanup)  
 [cluster-setup-verda.sh](tools/cluster-setup-verda.sh) (Verda cluster setup)  

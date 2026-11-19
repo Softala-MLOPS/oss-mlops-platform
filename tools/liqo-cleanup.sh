@@ -176,7 +176,7 @@ teardown_provider_vm() {
     step "provider VM teardown (Verda)"
     if ! VERDA_BIN="$(command -v verda 2>/dev/null)"; then
         [[ -x "${HOME}/.local/bin/verda" ]] \
-            || die "the Verda CLI is required (install it, e.g. with multicloud-setup.sh, then re-run)"
+            || die "the Verda CLI is required (install it with tools/consumer-setup.sh, then re-run)"
         VERDA_BIN="${HOME}/.local/bin/verda"
         export PATH="${HOME}/.local/bin:${PATH}"
     fi
@@ -219,7 +219,7 @@ echo "=== running the peering cleanup script! ==="
 step "checking environment"
 command -v kubectl >/dev/null 2>&1 || die "kubectl not found"
 command -v liqoctl >/dev/null 2>&1 || die "liqoctl not found"
-command -v jq     >/dev/null 2>&1 || die "jq not found"
+command -v jq     >/dev/null 2>&1 || die "jq not found (install it with tools/consumer-setup.sh)"
 kubectl get ns default >/dev/null 2>&1 \
     || die "cannot reach the local cluster (check KUBECONFIG / current context)"
 note "local cluster: $(kubectl config current-context 2>/dev/null || echo unknown)"

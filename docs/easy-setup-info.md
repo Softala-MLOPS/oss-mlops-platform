@@ -29,7 +29,7 @@ before the setup scripts. It asks a handful of organizer-facing questions -
 what kind of provider instances should be created (CPU/GPU), how they are
 billed (on-demand/spot), whether an idle monitor should tear providers down
 (and after how long, and how), how many provider VMs may exist and whether
-the consumer platform install should run - and writes everything, including
+the local consumer installation should run - and writes everything, including
 all developer-facing defaults, to `tools/multicloud.conf`. Every tool in
 `tools/` reads that file; precedence is
 
@@ -40,19 +40,41 @@ so any single flag or exported variable still overrides the config. Secrets
 `verda auth login` or `VERDA_CLIENT_ID`/`VERDA_CLIENT_SECRET`. The file is
 gitignored (it is per instance); re-running the wizard regenerates it.
 
+### Local consumer installation
+
+[`tools/consumer-setup.sh`](../tools/consumer-setup.sh) installs the
+consumer-side parts described in the manual guide: it checks the local
+prerequisites, installs `jq` and the [Verda CLI](https://docs.verda.com/cli/)
+when missing, installs `liqoctl` at `LIQO_VERSION` (replacing a stale client
+such as 1.0.1, which breaks against the 1.2.0 server with a confusing error),
+and installs/upgrades Liqo on the consumer cluster with auto-detected pod and
+service CIDRs. It is idempotent and can be re-run at any time:
+
+```
+./consumer-setup.sh            # install or repair
+./consumer-setup.sh --check    # verify only (used by multicloud-setup.sh)
+./consumer-setup.sh --force    # reinstall even when the version matches
+```
+
+Answer **yes** to the local consumer installation question in
+`tools/configure.sh` to run it automatically, or run it once by hand before
+`multicloud-setup.sh`. `multicloud-setup.sh` no longer installs consumer
+tools: if the local installation is missing or out of date it stops with
+instructions before creating a billable provider VM.
+
 ### Provisioning the VM automatically
 
 - Needs Verda Cloud API credentials: create them once in the Verda console
   (**Credentials > Cloud API credentials**), then either run `verda auth login`
   or export `VERDA_CLIENT_ID` / `VERDA_CLIENT_SECRET`. The Verda CLI is installed
-  automatically to `~/.local/bin` if missing.
+  by `tools/consumer-setup.sh` (to `~/.local/bin`) if missing.
 - Defaults: cheapest on-demand instance type with at least 4 vCPU / 16 GB, in
   the first location that has the type in stock, with a 50 GB OS volume running
   Ubuntu 24.04 + the newest CUDA version (no Jupyter/PyTorch extras), matching
   [verda-instance-setup.md](./verda-instance-setup.md).
 - Want a different VM? All flags are listed in `./multicloud-setup.sh --help`.
-  The values to pass come from three `verda` CLI commands (installed on the
-  first run):
+  The values to pass come from three `verda` CLI commands (installed by
+  `consumer-setup.sh`):
 
   | Flag              | Find valid values with |
   |-------------------|------------------------|

@@ -95,7 +95,7 @@ die() {
     exit 1
 }
 
-command -v jq >/dev/null 2>&1     || die "'jq' not found (install with: sudo apt install jq)"
+command -v jq >/dev/null 2>&1     || die "'jq' not found (install it with: tools/consumer-setup.sh)"
 command -v kubectl >/dev/null 2>&1 || die "'kubectl' not found"
 [[ -f "$SETUP_SCRIPT" ]]   || die "setup script not found: $SETUP_SCRIPT"
 [[ -f "$CLEANUP_SCRIPT" ]] || die "cleanup script not found: $CLEANUP_SCRIPT"
@@ -162,6 +162,8 @@ load_state() {
         deactivation_action: null,
         deactivation_mode: null,
         demand_since: 0,
+        last_activation_error: null,
+        last_error_at: null,
         stabilize_until: 0,
         cooldown_until: 0,
         idle_since: 0,
@@ -297,6 +299,27 @@ gather_demand() {
     return 0
 }
 
+# Best-effort human-readable reason why an activation did not succeed: pull
+# the error-ish lines out of the setup script's log. Stored in state.json so
+# 'mcctl status' can show WHY the provider is not coming up.
+activation_error_snippet() {  # $1 activation log path -> one short string
+    local f=$1 out
+    if [[ ! -f "$f" ]]; then
+        printf '%s' "activation log missing or never written (expected: $(basename "${f:-?}"))"
+        return 0
+    fi
+    if [[ ! -s "$f" ]]; then
+        printf '%s' "activation produced no output (empty log: $(basename "$f"))"
+        return 0
+    fi
+    # Prefer genuine error lines; fall back to the last log lines as context.
+    out="$(grep -iE 'error|failed|failure|unavailable|no capacity|out of capacity|no gpus?|quota|denied|timed? ?out|refused|invalid|exception|traceback|cursor|could not|cannot' "$f" 2>/dev/null | tail -n 3 | cut -c1-140 | paste -sd ' | ' -)" || true
+    if [[ -z "$out" ]]; then
+        out="$(tail -n 3 "$f" 2>/dev/null | cut -c1-140 | paste -sd ' | ' -)" || true
+    fi
+    printf '%s' "${out:0:320}"
+}
+
 # ===== demand ledger =====
 
 ledger_suppressed() {  # rc 0 when the id is suppressed
@@ -372,16 +395,27 @@ start_activation() {   # $1 trigger (manual|auto)  $2.. demand ids to credit
             log "Verda slot check unavailable; proceeding (provider already exists: $cur)"
             count=0
         else
+            st --arg e "Verda API could not be contacted - cannot verify the provider slot count (check verda CLI + credentials, or Verda may be down)" \
+               --argjson t "$(now)" '.last_activation_error = $e | .last_error_at = $t'
             log "activation aborted: cannot verify the provider slot count on Verda"
             return 1
         fi
     fi
     if (( count >= MAX_PROVIDERS )); then
-        set_note "demand present but the slot limit is reached (${count}/${MAX_PROVIDERS})"
-        if [[ "$trigger" == "manual" ]]; then
-            log "manual activation skipped: MAX_PROVIDERS=$MAX_PROVIDERS already on Verda"
+        # MAX_PROVIDERS limits VM *creation*. When our managed provider VM
+        # already exists on Verda (vm record present - DORMANT/READY/BUSY),
+        # activation re-peers THAT VM and creates nothing: the slot it would
+        # occupy is the one it already holds. Only block when activation
+        # would have to create a new VM (no provider exists).
+        if [[ -z "$(stget '.vm.hostname // empty')" ]]; then
+            set_note "demand present but the slot limit is reached (${count}/${MAX_PROVIDERS})"
+            st '.last_activation_error = null'
+            if [[ "$trigger" == "manual" ]]; then
+                log "manual activation skipped: MAX_PROVIDERS=$MAX_PROVIDERS already on Verda"
+            fi
+            return 1
         fi
-        return 1
+        log "slot count ${count}/${MAX_PROVIDERS}, but the provider VM already exists - activation re-peers it (creates nothing)"
     fi
 
     run_info="$(run_setup)" || { log "could not spawn the setup script"; return 1; }
@@ -581,21 +615,25 @@ tick() {
             set_note "activation in progress (${alog:+log: $(basename "$alog")})"
         elif virtual_node_ready; then
             st --argjson t "$(now)" --argjson s "$STABILIZE_SEC" \
-                '.stabilize_until = ($t + $s) | .activation_failures = 0'
+                '.stabilize_until = ($t + $s) | .activation_failures = 0 | .last_activation_error = null | .last_error_at = null'
             set_state "READY" "activation complete; stabilizing ${STABILIZE_SEC}s"
             log "activation complete: $PROVIDER_CLUSTER_ID peered; unserved-demand check in ${STABILIZE_SEC}s"
         else
-            local fails cool
+            local fails cool alog err
             fails="$(stget '.activation_failures // 0')"
             [[ "$fails" =~ ^[0-9]+$ ]] || fails=0
             fails=$((fails + 1))
+            alog="$(stget '.activation_log // empty')"
+            err="$(activation_error_snippet "$alog")"
             if (( TEARDOWN_COOLDOWN_SEC > 300 )); then cool=$TEARDOWN_COOLDOWN_SEC; else cool=300; fi
             st --argjson f "$fails" --argjson t "$(now)" --argjson c "$cool" \
-                '.activation_pid = null | .activation_failures = $f | .cooldown_until = ($t + $c)'
+                --arg e "$err" '.activation_pid = null | .activation_failures = $f |
+                .cooldown_until = ($t + $c) | .last_activation_error = $e | .last_error_at = $t'
             st '.state = ""'
             st --arg n "last activation failed; auto-activation retries after ${cool}s" '.note = $n'
-            history "activation failed (attempt $fails); cooldown ${cool}s (log: $(stget '.activation_log' || echo '?'))"
+            history "activation failed (attempt $fails): ${err:0:120}"
             log "activation failed (pid $apid gone, node not Ready); attempt $fails; cooldown ${cool}s"
+            log "activation failure reason (from log): ${err:0:300}"
         fi
     elif [[ "$cur" == "DEACTIVATING" ]]; then
         local dpid; dpid="$(stget '.deactivation_pid')"
@@ -652,7 +690,28 @@ tick() {
     done
     ledger_prune
 
-    if (( ${#fresh_ids[@]} > 0 )); then
+    local manual; manual="$(stget '.manual_demand // false')"
+
+    if [[ "$manual" == "true" ]]; then
+        # 'mcctl demand' is an explicit activation request: it must fire even
+        # when the pod-level detector sees nothing (the workload may queue in
+        # other namespaces or not have created its pods yet). Only an
+        # in-flight action can defer it; stabilization, cooldowns and
+        # AUTO_CREATE are bypassed. The flag is always cleared so a failed
+        # activation does not retry-spam every tick (the failure is recorded
+        # in last_activation_error instead).
+        st '.manual_demand = false'
+        if [[ "$cur" == "ACTIVATING" || "$cur" == "DEACTIVATING" ]]; then
+            set_note "manual activation requested; ${cur^} already in progress"
+        else
+            if (( ${#fresh_ids[@]} > 0 )); then
+                start_activation manual "${fresh_ids[@]}" || true
+            else
+                log "manual activation: no unschedulable pod detected in '${OFFLOAD_NAMESPACES}' (pods must be Pending and unschedulable); activating anyway"
+                start_activation manual || true
+            fi
+        fi
+    elif (( ${#fresh_ids[@]} > 0 )); then
         local dsince
         dsince="$(stget '.demand_since // 0')"
         if [[ "$dsince" == "0" || "$dsince" == "null" ]]; then
@@ -660,16 +719,11 @@ tick() {
             history "demand detected: ${fresh_ids[*]}"
             log "demand detected (grace ${DEMAND_GRACE_SEC}s): ${fresh_ids[*]}"
         elif (( ts - dsince >= DEMAND_GRACE_SEC )); then
-            local manual cd
-            manual="$(stget '.manual_demand // false')"
+            local cd
             cd="$(stget '.cooldown_until // 0')"
             if [[ "$cur" == "ACTIVATING" || "$cur" == "DEACTIVATING" ]]; then
                 # Something is already in flight; never start overlapping work.
                 set_note "demand present; ${cur^} already in progress"
-            elif [[ "$manual" == "true" ]]; then
-                # Manual commands bypass stabilization, cooldowns and
-                # AUTO_CREATE - only in-flight actions can block them.
-                start_activation manual "${fresh_ids[@]}" || true
             elif [[ "$(stget '.stabilize_until // 0')" != "0" ]] && (( ts < $(stget '.stabilize_until') )); then
                 # The just-activated demand must not re-trigger before the
                 # suppression decision (this is what breaks create loops).

@@ -12,11 +12,13 @@ set -euo pipefail
 #   4. Installs k3s
 #   5. Sets up the kubeconfig and waits for the k3s API
 #   6. Exports the kubeconfig (cluster-b.yaml) with the public IP
-#   7. Installs liqoctl and Liqo
+#   7. Installs liqoctl and Liqo, forcing both to LIQO_VERSION (a stale
+#      client/server mismatch breaks later commands with a confusing error)
 #   8. Installs NVIDIA device plugin with correct runtimeClassName (GPU support)
 #
 # After this script runs, you still need to:
 #   - Transfer cluster-b.yaml to cPouta
+#   - Run the local consumer install (tools/consumer-setup.sh) if not done yet
 #   - Run liqoctl peer from cPouta
 #   - Run liqoctl offload commands from cPouta
 #   - Patch ResourceSlice: kubectl patch resourceslice cluster-b -n liqo-tenant-cluster-b --type=merge -p '{"spec":{"resources":{"nvidia.com/gpu":"1"}}}'
@@ -43,6 +45,38 @@ MARKER="/var/lib/verda-liqo-start.done"
 
 log() { echo "[startup] $(date '+%H:%M:%S') $*"; }
 
+# ===== Liqo version helpers =====
+# liqoctl installs the chart matching its own client version, and a client
+# different from the deployed server breaks later with a confusing error.
+# Both sides are compared ignoring a leading "v".
+normalize_version() {
+    local v=${1:-}
+    v="${v#v}"
+    v="${v#V}"
+    printf '%s' "$v"
+}
+
+liqoctl_client_version() {
+    command -v liqoctl >/dev/null 2>&1 || return 1
+    liqoctl version 2>/dev/null \
+        | awk '/Client version[[:space:]]*:/{print $3; exit}'
+}
+
+liqoctl_server_version() {
+    command -v liqoctl >/dev/null 2>&1 || return 1
+    local v
+    v="$(liqoctl version 2>/dev/null \
+        | awk '/Server version[[:space:]]*:/{print $3; exit}')" || return 1
+    case "$v" in
+        ""|Unknown|unknown) return 0 ;;
+    esac
+    printf '%s' "$v"
+}
+
+version_is() { # version expected
+    [[ "$(normalize_version "${1:-}")" == "$(normalize_version "${2:-}")" ]]
+}
+
 export HOME="${HOME:-/root}"
 
 # apt-get wrapper: on a fresh VM, cloud-init/unattended-upgrades hold the apt
@@ -65,10 +99,19 @@ if command -v cloud-init >/dev/null 2>&1; then
     cloud-init status --wait >/dev/null 2>&1 || true
 fi
 
-# Skip if already ran
+# Skip if already ran - but only when the local Liqo installation still
+# matches LIQO_VERSION. A stale client/server must be repaired, not skipped.
 if [ -f "$MARKER" ]; then
-    log "Setup already completed. Delete $MARKER to re-run."
-    exit 0
+    current_client="$(liqoctl_client_version || true)"
+    current_server="$(liqoctl_server_version || true)"
+    if version_is "$current_client" "$LIQO_VERSION" \
+        && version_is "$current_server" "$LIQO_VERSION"; then
+        log "Setup already completed (Liqo ${LIQO_VERSION}). Delete $MARKER to re-run."
+        exit 0
+    fi
+    log "Setup marker exists but the Liqo version is missing/out of date"
+    log "  client: ${current_client:-missing}  server: ${current_server:-unknown}  required: ${LIQO_VERSION}"
+    log "Re-running the version enforcement (delete $MARKER to force a full re-run)."
 fi
 
 # ===== 1. System Dependencies =====
@@ -190,22 +233,49 @@ log "kubeconfig exported to /root/cluster-b.yaml with public IP"
 # Install liqoctl when missing, or replace it when its version does not match
 # LIQO_VERSION (liqoctl install deploys the chart matching the binary's own
 # version, so a stale binary yields a stale Liqo install).
-if ! command -v liqoctl >/dev/null 2>&1 \
-    || [[ "$(liqoctl version 2>/dev/null | awk '/Client version/{print $3}')" != "${LIQO_VERSION}" ]]; then
-    log "Installing liqoctl ${LIQO_VERSION}..."
+current_client="$(liqoctl_client_version || true)"
+if ! version_is "$current_client" "$LIQO_VERSION"; then
+    if [ -n "$current_client" ]; then
+        log "Replacing liqoctl ${current_client} with ${LIQO_VERSION} (client must match the Liqo server)..."
+    else
+        log "Installing liqoctl ${LIQO_VERSION}..."
+    fi
     tmp_dir=$(mktemp -d)
-    curl --fail -LS \
-        "https://github.com/liqotech/liqo/releases/download/${LIQO_VERSION}/liqoctl-linux-amd64.tar.gz" \
-        | tar -xz -C "$tmp_dir"
+    if ! curl --fail -LS \
+            "https://github.com/liqotech/liqo/releases/download/${LIQO_VERSION}/liqoctl-linux-amd64.tar.gz" \
+            | tar -xz -C "$tmp_dir"; then
+        rm -rf "$tmp_dir"
+        log "ERROR: could not download/extract liqoctl ${LIQO_VERSION}"
+        exit 1
+    fi
     install -o root -g root -m 0755 "$tmp_dir/liqoctl" /usr/local/bin/liqoctl
     rm -rf "$tmp_dir"
+    hash -r
+    current_client="$(liqoctl_client_version || true)"
+    if ! version_is "$current_client" "$LIQO_VERSION"; then
+        log "ERROR: liqoctl installation failed (client reports '${current_client:-unknown}', expected ${LIQO_VERSION})"
+        exit 1
+    fi
 else
     log "liqoctl ${LIQO_VERSION} already installed."
 fi
 
 # ===== 9. Install Liqo on cluster =====
-log "Installing Liqo with cluster-id: ${CLUSTER_ID}..."
-liqoctl install k3s --cluster-id "${CLUSTER_ID}" --kubeconfig /root/.kube/config
+log "Installing Liqo ${LIQO_VERSION} with cluster-id: ${CLUSTER_ID}..."
+liqoctl install k3s --cluster-id "${CLUSTER_ID}" --kubeconfig /root/.kube/config \
+    --version "${LIQO_VERSION}" --skip-confirm \
+    || { log "ERROR: Liqo installation failed on the provider (see the output above)"; exit 1; }
+
+# Enforce the exact version on both sides: a client/server mismatch breaks
+# later Liqo commands with a confusing error instead of an obvious one.
+current_client="$(liqoctl_client_version || true)"
+current_server="$(liqoctl_server_version || true)"
+if ! version_is "$current_client" "$LIQO_VERSION" || ! version_is "$current_server" "$LIQO_VERSION"; then
+    log "ERROR: Liqo version verification failed"
+    log "  client: ${current_client:-missing}  server: ${current_server:-unknown}  required: ${LIQO_VERSION}"
+    exit 1
+fi
+log "Liqo ${LIQO_VERSION} verified (client and server)."
 
 # ===== Install NVIDIA device plugin (GPU support) =====
 # The standard device plugin yaml does not work with k3s because it runs

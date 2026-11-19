@@ -73,7 +73,9 @@ These are all the technologies added for multi-cloud support:
 
 ### 3.1 Consumer cluster (cPouta VM)
 
-No additional setup. Only requirement: the OSS-MLOPS Platform repository is cloned and installed (see [Prerequisites](#2-prerequisites)).
+No additional cluster setup. Only requirement: the OSS-MLOPS Platform repository is cloned and installed (see [Prerequisites](#2-prerequisites)).
+
+The local consumer installation (jq and the Verda CLI, plus liqoctl + Liqo in sections 4.1 and 4.2 below) is automated by [tools/consumer-setup.sh](tools/consumer-setup.sh). Run it before `multicloud-setup.sh`, or answer yes to the local consumer installation question in `tools/configure.sh`.
 
 ### 3.2 Provider cluster (Verda VM)
 
@@ -132,6 +134,8 @@ sudo cat /etc/rancher/k3s/k3s.yaml > /root/.kube/config
 > **Note:** The Verda setup script may already install some of these tools, but verify that they're installed on **both** machines before skipping any sections.
 
 ### 4.1 Install liqoctl (on both VMs)
+
+> **Consumer (cPouta):** run [tools/consumer-setup.sh](tools/consumer-setup.sh) instead. It installs `liqoctl` at the configured `LIQO_VERSION` and forces a stale client (for example 1.0.1 against a 1.2.0 server) to be replaced, then installs Liqo (section 4.2). The manual commands below remain the provider-side reference.
 
 ```bash
 curl --fail -LS \

@@ -2,6 +2,7 @@
 
 Related:
 [multicloud-setup.sh](../tools/multicloud-setup.sh) (activation does the provisioning/peering)
+[consumer-setup.sh](../tools/consumer-setup.sh) (local consumer install required before activation)
 [liqo-cleanup.sh](../tools/liqo-cleanup.sh) (teardown does the unpeering/deleting)
 [easy-setup-info.md](./easy-setup-info.md)
 
@@ -114,6 +115,52 @@ mcctl stop --delete-vm             # e.g. delete-vm | power-off | unpeer | nothi
 `END_ACTION=ask` (default), `mcctl stop` without flags asks which final VM
 action to take (recommended: delete-vm, the only action that stops Verda
 billing).
+
+## When activation is not working (finding out WHY)
+
+Provider VMs cannot always be created - Verda may be out of inventory in the
+chosen zone, the quota may be exhausted, credentials may be wrong, or the
+setup script may fail for another reason. The manager makes this visible
+instead of leaving the demand pending silently:
+
+- Every failed activation attempt is counted and the *reason is extracted
+  from the setup script's own output log* into the state file
+  (`last_activation_error`, `last_error_at`, `activation_failures`).
+- `mcctl status` shows a prominent `problem:` section as long as the last
+  activation did not succeed, e.g.:
+
+  ```
+  problem:      ACTIVATION IS NOT WORKING - 3 failed attempt(s), last failure 2m30s ago
+                reason: ERROR: create failed: no inventory available for zone fi-hel2 ...
+                full setup output: cat ~/.local/state/mlops-multicloud/activation-20261110-....log
+  ```
+
+- `mcctl log` contains the full daemon log, including the same failure
+  reasons; the per-attempt output of the setup script is in
+  `$STATE_DIR/activation-<timestamp>.log`.
+
+Where the different failures come from:
+
+| Symptom in `problem:` | Meaning / where it came from |
+|---|---|
+| `Verda API could not be contacted - cannot verify the provider slot count` | verda CLI missing/not on PATH, bad credentials, or Verda down. New VMs are NOT created in this case (the slot check protects the cap); the log in `manager.log` has the raw error. Install the local tools with `tools/consumer-setup.sh`. |
+| `no inventory available` / zone errors in `reason:` | Verda has no capacity for the configured instance kind/zone/pricing (e.g. all spot GPUs taken). Fix: change `CREATE_KIND` / `CREATE_PRICING` / zone in `tools/multicloud.conf`, or wait - the manager retries automatically after a short cooldown (min 300 s per failure). |
+| `activation log missing or never written` | the setup script died before producing output - run `tools/multicloud-setup.sh` by hand and check `manager.log`. |
+
+Manual `mcctl demand` is an explicit activation request, not a demand *hint*:
+it starts an activation on the next tick even when no unschedulable pod is
+detectable (the manager's detector only sees Pending pods with the
+`Unschedulable` condition in the `OFFLOAD_NAMESPACES` namespaces - workloads
+that queue elsewhere, or that have not created their pods yet, are invisible
+to it). It bypasses the demand-grace period, stabilization and the cooldown
+(but never `MAX_PROVIDERS`), so you can force a retry at any time. If the
+demand cannot be served at all, the ledger suppresses it after
+`STABILIZE_SEC` (`mcctl demand clear` resets).
+
+`mcctl status` shows what the manager's detector currently sees
+(`demand check:` line). If it reports no unschedulable pods while you know
+jobs are waiting, the jobs are either outside `OFFLOAD_NAMESPACES` or not yet
+in a Pending/Unschedulable state - use `mcctl demand` to activate anyway.
 
 ## Configuration
 

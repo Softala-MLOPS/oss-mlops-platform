@@ -45,6 +45,9 @@ set -euo pipefail
 # Requires on the consumer VM: kubectl, curl, jq and, for the KFP API
 # connection, an active port-forward:
 #   kubectl port-forward svc/ml-pipeline-ui -n kubeflow 8080:80
+# jq is part of the local consumer installation (tools/consumer-setup.sh). The
+# kfp==1.8.22 Python environment below is demo-specific: it is created lazily
+# in a cached venv and is intentionally not part of consumer-setup.sh.
 # Details in docs/quick-demo.md. Disconnect peering with tools/liqo-cleanup.sh.
 # ===========================
 
@@ -148,7 +151,12 @@ done
 # ===== (1) preflight (consumer) =====
 step "checking prerequisites (consumer)"
 for cmd in kubectl curl jq; do
-    command -v "$cmd" >/dev/null 2>&1 || die "'$cmd' not found on this machine"
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        if [[ "$cmd" == jq ]]; then
+            die "'jq' not found on this machine (install it with tools/consumer-setup.sh)"
+        fi
+        die "'$cmd' not found on this machine"
+    fi
 done
 kubectl get nodes >/dev/null 2>&1 \
     || die "cannot reach the consumer cluster (check KUBECONFIG / current context)"
