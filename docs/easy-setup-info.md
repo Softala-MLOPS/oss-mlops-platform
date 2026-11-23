@@ -69,8 +69,10 @@ instructions before creating a billable provider VM.
   or export `VERDA_CLIENT_ID` / `VERDA_CLIENT_SECRET`. The Verda CLI is installed
   by `tools/consumer-setup.sh` (to `~/.local/bin`) if missing.
 - Defaults: cheapest on-demand instance type with at least 4 vCPU / 16 GB, in
-  the first location that has the type in stock, with a 50 GB OS volume running
-  Ubuntu 24.04 + the newest CUDA version (no Jupyter/PyTorch extras), matching
+  the first location that has the type in stock, with a 50 GB OS volume
+  running Ubuntu 24.04 + the newest CUDA version available for the type with
+  `--gpu` (the plain image, not the Docker variant), or plain Ubuntu 24.04
+  without CUDA otherwise (no Jupyter/PyTorch extras), matching
   [verda-instance-setup.md](./verda-instance-setup.md).
 - Want a different VM? All flags are listed in `./multicloud-setup.sh --help`.
   The values to pass come from three `verda` CLI commands (installed by
@@ -78,11 +80,19 @@ instructions before creating a billable provider VM.
 
   | Flag              | Find valid values with |
   |-------------------|------------------------|
-  | `--instance-type` | `verda instance-types` |
-  | `--location`      | `verda availability`   |
-  | `--os`            | `verda images`         |
+  | `--instance-type` | `verda instance-types` (add `--gpu` for GPU types) |
+  | `--location`      | `verda availability` (add `--spot` when using `--spot`) |
+  | `--os`            | `verda images --type TYPE` |
 
   Example: `./multicloud-setup.sh --instance-type CPU.4V.16G --location FIN-01`
+
+  Spot and on-demand have **separate stock lists**, and a type can be in stock
+  in only one of them at a time (e.g. the cheap GPU type `1V100.4V` currently
+  shows up in `verda availability --spot` but not in the on-demand list). Check
+  with the variant matching the `--spot` flag you pass to the script.
+
+  Example: `./multicloud-setup.sh --instance-type 1V100.4V --spot --gpu`
+  (cheapest GPU provider; spot instances can be evicted by Verda)
 
   The script prints the values it picks when it provisions, so the easiest
   start is to run it once and adjust from there. Defaults (instance type,

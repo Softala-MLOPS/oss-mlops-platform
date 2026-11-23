@@ -347,8 +347,13 @@ resolve_image() {
           | select(($t | test("jupyter|pytorch|tensorflow|conda")) | not)
           | select($t | contains("ubuntu"))
           | {slug: .image_type,
+             # GPU: newest CUDA first (plain Ubuntu is the fallback when the
+             # type has no CUDA images); CPU: no CUDA. The plain image wins
+             # over its Docker variant whenever both exist.
              rank: [if ($t | contains("24.04")) then 0 else 1 end,
-                    (if $want_gpu == 1 then (0 - ($t | cuda_ver)) else (if ($t | test("cuda")) then 1 else 0 end) end),
+                    (if $want_gpu == 1
+                     then (0 - ($t | cuda_ver))
+                     else (if ($t | test("cuda")) then 1 else 0 end) end),
                     (if ($t | test("docker")) then 1 else 0 end)]} ]
         | sort_by(.rank)
         | first | .slug // empty' <<<"$images")"
@@ -721,7 +726,17 @@ else
     # A recreated provider VM leaves a stale nonce secret behind, which makes
     # peering fail at the authentication step. Always drop it before peering.
     kubectl delete secret liqo-signed-nonce -n "$TENANT_NS" --ignore-not-found >/dev/null 2>&1 || true
-    liqoctl peer --remote-kubeconfig "$OUT"
+    # With --gpu, negotiate the GPU into the peering quota up front. The
+    # quota is enforced twice (scheduler + the provider's ShadowPod webhook)
+    # and the webhook rejects reflected pods asking for a resource the quota
+    # does not list ("... quota limit not found for this peering"). Keys not
+    # listed here still get the provider's default quota values.
+    if $GPU; then
+        liqoctl peer --remote-kubeconfig "$OUT" \
+            --resource="nvidia.com/gpu=${GPU_COUNT}"
+    else
+        liqoctl peer --remote-kubeconfig "$OUT"
+    fi
     wait_for_virtual_node
 fi
 
@@ -767,22 +782,38 @@ fi
 # ===== (9) GPU extras =====
 if $GPU; then
     step "advertising the provider GPU through Liqo"
-    # Liqo does not automatically advertise GPUs on the virtual node. Since
-    # Liqo v1.x the advertised resources live in the VirtualNode's
-    # resourceQuota: the v0.x-era ResourceSlice patch no longer applies (the
-    # ResourceSlice is now only the authentication handshake) and the bare
-    # 'resourceslice' name even resolves to the unrelated Kubernetes DRA
-    # ResourceSlice instead of Liqo's. Patch the quota and label the node so
-    # GPU pods can schedule onto it.
+    # Liqo does not automatically advertise GPUs; the peering quota must list
+    # nvidia.com/gpu. That quota is negotiated in the ResourceSlice
+    # (spec.resources -> status.resources) and mirrored into the VirtualNode's
+    # resourceQuota and the provider-side Quota that the ShadowPod webhook
+    # enforces. Patch the ResourceSlice (the source of truth): patching only
+    # the VirtualNode is reverted by its controller and still leaves the
+    # webhook rejecting GPU pods. The peering above already requests the GPU
+    # via 'liqoctl peer --resource'; this patch covers re-runs on an
+    # already-peered cluster. (Bare 'resourceslice' resolves to the unrelated
+    # Kubernetes DRA ResourceSlice, hence the full group name.)
     for _ in $(seq 1 24); do
-        kubectl get virtualnode "$CLUSTER_ID" -n "$TENANT_NS" >/dev/null 2>&1 && break
+        kubectl get resourceslices.authentication.liqo.io "$CLUSTER_ID" -n "$TENANT_NS" >/dev/null 2>&1 && break
         sleep 5
     done
-    kubectl get virtualnode "$CLUSTER_ID" -n "$TENANT_NS" >/dev/null 2>&1 \
-        || die "VirtualNode $CLUSTER_ID not found in $TENANT_NS"
-    kubectl patch virtualnode "$CLUSTER_ID" -n "$TENANT_NS" --type=merge \
-        -p "{\"spec\":{\"resourceQuota\":{\"hard\":{\"nvidia.com/gpu\":\"${GPU_COUNT}\"}}}}"
+    kubectl get resourceslices.authentication.liqo.io "$CLUSTER_ID" -n "$TENANT_NS" >/dev/null 2>&1 \
+        || die "ResourceSlice $CLUSTER_ID not found in $TENANT_NS"
+    kubectl patch resourceslices.authentication.liqo.io "$CLUSTER_ID" -n "$TENANT_NS" --type=merge \
+        -p "{\"spec\":{\"resources\":{\"nvidia.com/gpu\":\"${GPU_COUNT}\"}}}"
     kubectl label node "$CLUSTER_ID" nvidia.com/gpu=true --overwrite
+    # GPU pods run with runtimeClassName: nvidia so the provider's containerd
+    # injects the driver libraries (without it torch cannot see the GPU -
+    # verified on k3s). Pods are admitted on the consumer before Liqo
+    # reflects them, and the consumer rejects pods naming a RuntimeClass it
+    # does not have - so create a stub here as well. The stub is never
+    # executed on the consumer; the pod only runs on the provider node.
+    kubectl apply -f - >/dev/null <<EOF
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: nvidia
+handler: nvidia
+EOF
     # The virtual-kubelet propagates the quota to the node's allocatable with
     # a short delay; wait for it so the setup ends in a verified state.
     for _ in $(seq 1 12); do
@@ -793,7 +824,7 @@ if $GPU; then
         fi
         sleep 5
     done
-    if ${advertised}; then
+    if ${advertised:-false}; then
         note "${CLUSTER_ID} now advertises nvidia.com/gpu=${GPU_COUNT}"
     else
         die "node ${CLUSTER_ID} does not advertise nvidia.com/gpu after 60s (check the virtual-kubelet pod in $TENANT_NS)"
