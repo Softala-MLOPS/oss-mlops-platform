@@ -55,6 +55,7 @@ From the consumer VM:
 ```sh
 ./tools/run-quick-demo.sh                # fast variant, no MLflow
 ./tools/run-quick-demo.sh --with-mlflow  # train step also logs to MLflow/MinIO
+./tools/run-quick-demo.sh --gpu          # train step trains on the provider GPU
 ./tools/run-quick-demo.sh --help         # all options (data URL, run name, ...)
 ```
 
@@ -115,11 +116,54 @@ chosen on purpose, so the disclaimer would only bury the useful output.
   params/metrics/model to the tracking server via MinIO, like the full demo
   pipeline - use it to test MLflow connectivity from both clusters as well.
 
+## GPU variant: training on the provider GPU
+
+`--gpu` runs the train step on the provider's GPU instead of the CPU:
+
+```sh
+./tools/run-quick-demo.sh --gpu
+```
+
+It needs a provider set up with `multicloud-setup.sh --gpu`, and cannot be
+combined with `--with-mlflow`.
+
+What changes:
+
+- The train step uses PyTorch/CUDA instead of scikit-learn. Same model, same
+data, same metrics, so the results are comparable.
+- The pod asks for one GPU (`nvidia.com/gpu: 1`). The consumer has no GPU, so
+this request also places the pod on the provider's virtual node.
+- The pod runs with `runtimeClassName: nvidia`, so the provider injects the
+NVIDIA driver.
+
+Expected: the `train-gpu` log shows `Training on GPU: <device name>` and the
+loss going down. The placement report shows `train-gpu` as `OFFLOADED`.
+
+The image is `pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime`. It covers GPUs
+from `sm_75` to `sm_120` (A100, A6000, H100, H200, B200, RTX PRO 6000). Older
+or newer GPUs (V100, L40S, RTX 6000 Ada, B300/GB300) fail with a clear error;
+use a newer CUDA image for those.
+
+> **NOTE:** The GPU demo should be fixed to always work with the defaults using
+any GPU, but the current CUDA defaults provided by Verda etc. just happen to 
+mismatch a bit with the PyTorch version depending on the GPU. Small fix, but 
+annoying!
+
+Troubleshooting:
+
+- Pod stays `Pending` with `FailedReflection ... quota limit not found`: the
+  peering quota has no GPU. Re-run `multicloud-setup.sh --gpu`.
+- Pod stays `Pending` with `quota usage exceeded - free 0`: finished pods from
+  an earlier run still hold the GPU. `run-quick-demo.sh --gpu` deletes them
+  automatically; by hand: `kubectl delete pod -n kubeflow <name>`.
+- `CUDA error: no kernel image is available`: the GPU is newer than the
+  PyTorch image. Use a newer CUDA image.
+
 ## Files
 
 - [`pipelines/quick_demo/components.py`](../pipelines/quick_demo/components.py)
   (pull_data / preprocess mirror `workPouta`'s components; train_light /
-  train_light_mlflow are the two train variants)
+  train_light_mlflow / train_gpu are the three train variants)
 - [`pipelines/quick_demo/pipeline.py`](../pipelines/quick_demo/pipeline.py)
   (the 3-step pipeline)
 - [`pipelines/quick_demo/args.py`](../pipelines/quick_demo/args.py)

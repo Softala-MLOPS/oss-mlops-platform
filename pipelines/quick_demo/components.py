@@ -6,7 +6,9 @@
 # cluster that already ran the full demo pipeline reuses the cached image.
 # train_light is a faster variant of train: sklearn-only, no MLflow/MinIO
 # round-trip. train_light_mlflow keeps the MLflow logging for runs started
-# with --with-mlflow.
+# with --with-mlflow. train_gpu is the --gpu variant: the same ElasticNet
+# objective trained with torch on the provider's CUDA GPU (it requests one
+# nvidia.com/gpu, see pipeline.py).
 import os
 
 from kfp.v2.dsl import component, Input, Output, Dataset, Artifact, Model
@@ -238,3 +240,122 @@ def train_light_mlflow(
 
         output = namedtuple('Output', ['storage_uri', 'run_id'])
         return output(mlflow.get_artifact_uri(), run_id)
+
+
+@component(
+    # torch + CUDA come with the image; installing them via packages_to_install
+    # would download hundreds of MB on every run. The image is pulled once per
+    # node and cached. The CSVs are read with the stdlib csv module, so there
+    # is nothing to pip install at pod start. cu128 is required: 2.4.x
+    # (cuda12.1) has no sm_120 kernels for Blackwell GPUs. 2.7.1 covers both
+    # sm_90 (H100) and sm_120 (RTX PRO 6000).
+    base_image="pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime",
+    output_component_file=_output_component_file("train_gpu_component.yaml"),
+)
+def train_gpu(
+    train_set: Input[Dataset],
+    test_set: Input[Dataset],
+    saved_model: Output[Model],
+    target: str = "quality",
+    alpha: float = 0.5,
+    l1_ratio: float = 0.5,
+) -> NamedTuple("Output", [('rmse', float), ('mae', float), ('r2', float),]):
+    """
+    GPU train component: the same ElasticNet objective as train_light (MSE +
+    L1/L2 penalties from alpha/l1_ratio), optimized with full-batch Adam on
+    the CUDA GPU instead of sklearn's CPU coordinate descent. Like
+    train_light it only logs metrics to the pod log - no MLflow / MinIO.
+    """
+    import csv
+    import logging
+    from collections import namedtuple
+
+    import torch
+
+    logging.basicConfig(level=logging.INFO)
+    logger = logging.getLogger(__name__)
+
+    # A hard failure here is the clearest diagnosis when the pod got a GPU
+    # allocated but the NVIDIA container runtime did not inject the driver
+    # libraries (on k3s that usually means the pod needs runtimeClassName:
+    # nvidia - see docs/quick-demo.md, "GPU variant").
+    if not torch.cuda.is_available():
+        raise RuntimeError(
+            "CUDA is not available inside this pod although it requested a "
+            "GPU. Likely the NVIDIA container runtime did not inject the "
+            "driver libraries (on k3s the pod may need runtimeClassName: "
+            "nvidia) or the provider node has no GPU driver - see "
+            "docs/quick-demo.md (GPU variant) for the fallbacks."
+        )
+    device = torch.device("cuda")
+    logger.info("Training on GPU: %s", torch.cuda.get_device_name(0))
+
+    # The GPU's compute capability must be in the image's compiled arch list.
+    # A mismatch only surfaces later as the opaque "CUDA error: no kernel
+    # image is available for execution on the device" (e.g. Blackwell sm_120
+    # with a cuda12.1 build), so check it up front.
+    capability = "sm_%d%d" % torch.cuda.get_device_capability(0)
+    if capability not in torch.cuda.get_arch_list():
+        raise RuntimeError(
+            "The GPU is %s but this PyTorch build only supports %s. The GPU "
+            "is newer than the image - use a cu12x PyTorch image built for "
+            "it (e.g. pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime). See "
+            "docs/quick-demo.md (GPU variant)."
+            % (capability, torch.cuda.get_arch_list())
+        )
+
+    def load_xy(path):
+        with open(path, newline="") as fp:
+            reader = csv.reader(fp)
+            header = next(reader)
+            rows = [[float(value) for value in row] for row in reader]
+        target_idx = header.index(target)
+        x = [[v for i, v in enumerate(row) if i != target_idx] for row in rows]
+        y = [row[target_idx] for row in rows]
+        return (
+            torch.tensor(x, dtype=torch.float32, device=device),
+            torch.tensor(y, dtype=torch.float32, device=device).reshape(-1, 1),
+        )
+
+    train_x, train_y = load_xy(train_set.path)
+    test_x, test_y = load_xy(test_set.path)
+
+    # ElasticNet loss: MSE + alpha*l1_ratio*|w|_1
+    #                     + 0.5*alpha*(1-l1_ratio)*|w|_2^2
+    # (the same objective train_light's sklearn ElasticNet minimizes).
+    model = torch.nn.Linear(train_x.shape[1], 1).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.05)
+    l1_penalty = alpha * l1_ratio
+    l2_penalty = 0.5 * alpha * (1.0 - l1_ratio)
+
+    logger.info("Fitting model on the GPU (%d samples, %d features)...",
+                train_x.shape[0], train_x.shape[1])
+    for epoch in range(300):
+        optimizer.zero_grad()
+        loss = torch.mean((model(train_x) - train_y) ** 2)
+        loss = loss + l1_penalty * model.weight.abs().sum()
+        loss = loss + l2_penalty * (model.weight ** 2).sum()
+        loss.backward()
+        optimizer.step()
+        if (epoch + 1) % 100 == 0:
+            logger.info("  epoch %d: loss %.4f", epoch + 1, loss.item())
+
+    logger.info("Predicting...")
+    with torch.no_grad():
+        error = model(test_x) - test_y
+        rmse = torch.sqrt(torch.mean(error ** 2))
+        mae = torch.mean(error.abs())
+        r2 = 1.0 - torch.sum(error ** 2) / torch.sum((test_y - test_y.mean()) ** 2)
+
+    logger.info("GPU ElasticNet model (alpha=%f, l1_ratio=%f):", alpha, l1_ratio)
+    logger.info("  RMSE: %s", rmse.item())
+    logger.info("  MAE: %s", mae.item())
+    logger.info("  R2: %s", r2.item())
+
+    # save model as KFP artifact (the state_dict is enough to reload it with
+    # torch; no MLflow logging here, same as train_light).
+    logger.info("Saving model to: %s", saved_model.path)
+    torch.save(model.state_dict(), saved_model.path)
+
+    output = namedtuple('Output', ['rmse', 'mae', 'r2'])
+    return output(rmse.item(), mae.item(), r2.item())
