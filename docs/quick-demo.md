@@ -125,7 +125,11 @@ chosen on purpose, so the disclaimer would only bury the useful output.
 ```
 
 It needs a provider set up with `multicloud-setup.sh --gpu`, and cannot be
-combined with `--with-mlflow`.
+combined with `--with-mlflow`. With the shared configuration
+([tools/configure.sh](../tools/configure.sh)) the same selection is
+`CREATE_KIND=gpu` in `tools/multicloud.conf`, which the setup script maps onto
+`--gpu` (an exported environment variable or a CLI flag still wins over the
+file).
 
 What changes:
 

@@ -51,6 +51,7 @@ fi
 if [[ ! -r "$CONF" ]]; then
     _raw_fail "config file not readable: $CONF (check its permissions)"
 fi
+# shellcheck source=/dev/null
 if ! . "$CONF" 2>/dev/null; then
     printf 'ERROR: could not source the config file: %s\n' "$CONF" >&2
     printf 'details (syntax check):\n' >&2
@@ -288,7 +289,6 @@ unschedulable_pods() {
 # Fill DEMAND_IDS (ns/name) + DEMAND_UIDS.
 DEMAND_IDS=(); DEMAND_UIDS=()
 gather_demand() {
-    local -a pairs=()
     local pair
     DEMAND_IDS=(); DEMAND_UIDS=()
     while IFS= read -r pair; do
@@ -514,19 +514,26 @@ reconcile() {
         return 0
     fi
 
-    local found prev_id
+    local found prev_id api_rc=0
     prev_id="$(stget '.vm.id // empty')"
-    found="$(find_managed_instance 2>/dev/null)" || found=""
+    found="$(find_managed_instance 2>/dev/null)" || api_rc=$?
     if [[ -n "$found" ]]; then
         local id status
         id="${found%%$'\t'*}"
         status="${found##*$'\t'}"
         st --arg h "$PROVIDER_HOSTNAME" --arg id "$id" --arg st "$status" '.vm = (((.vm // {}) + {hostname:$h, id:$id}) + {status:$st})'
         set_state "DORMANT" "VM exists on Verda (id $id, status $status) but is not peered"
-    elif [[ -f "$PROVIDER_KUBECONFIG" ]]; then
+    elif (( api_rc != 0 )) && [[ -f "$PROVIDER_KUBECONFIG" ]]; then
+        # Verda could not be queried, so the kubeconfig is the only evidence
+        # that a VM might exist. Treat it as DORMANT (do not create another).
         st --arg h "$PROVIDER_HOSTNAME" '.vm = ((.vm // {}) + {hostname:$h})'
         set_state "DORMANT" "VM assumed (kubeconfig present); Verda API unavailable"
     else
+        # Either Verda answered with no managed instance or there is no
+        # evidence at all. An existing kubeconfig alone is NOT proof of a VM
+        # when the API answered: it is left over from a deleted/recreated
+        # instance, and claiming DORMANT would warn about billing for a VM
+        # that does not exist.
         if [[ -n "$prev_id" ]]; then
             local dstamp; dstamp="$(stget '.deactivation_started // 0')"
             # Only mention external deletion when OUR teardown has not just finished.
@@ -539,7 +546,11 @@ short cooldown ${TEARDOWN_COOLDOWN_SEC}s"
                 '.cooldown_until = ($t + $c)'
         fi
         st '.vm = null'
-        set_state "EMPTY"
+        if (( api_rc == 0 )) && [[ -f "$PROVIDER_KUBECONFIG" ]]; then
+            set_state "EMPTY" "no managed VM on Verda (stale kubeconfig ${PROVIDER_KUBECONFIG##*/} ignored; delete it or re-run tools/multicloud-setup.sh)"
+        else
+            set_state "EMPTY"
+        fi
     fi
     return 0
 }

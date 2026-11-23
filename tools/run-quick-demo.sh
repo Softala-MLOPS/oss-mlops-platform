@@ -195,7 +195,8 @@ if $GPU; then
         -o jsonpath='{.status.allocatable.nvidia\.com/gpu}' 2>/dev/null || true)"
     if [[ -z "$GPU_AVAILABLE" || "$GPU_AVAILABLE" == "0" ]]; then
         die "virtual node ${VIRTUAL_NODE} advertises no nvidia.com/gpu - the GPU step would hang in Pending.
-Provision the provider with 'multicloud-setup.sh --gpu' (see docs/quick-demo.md, GPU variant)."
+Provision the provider with 'multicloud-setup.sh --gpu' - or CREATE_KIND=gpu in tools/multicloud.conf,
+which the setup script maps onto --gpu (see docs/quick-demo.md, GPU variant)."
     fi
     note "virtual node ${VIRTUAL_NODE} advertises nvidia.com/gpu=${GPU_AVAILABLE}"
     # Liqo's ShadowPod webhook does not free the peering quota for finished
