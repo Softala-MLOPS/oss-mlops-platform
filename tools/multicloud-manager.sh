@@ -265,10 +265,27 @@ virtual_node_ready() {
 
 # Running/Pending pods on the provider (the same check used by
 # monitor-verda-activity.sh): pod names whose NODE is the virtual node.
+# rc 0 when this pod cannot tolerate virtual nodes, i.e. it was admitted
+# before a provider existed (Liqo injects the toleration at admission time).
+# Such a pod can never be scheduled on the provider it triggered - it needs to
+# be recreated, or the offload admission policy (tools/consumer-setup.sh) has
+# to be installed so future pods get the toleration up front.
+pod_missing_virtual_node_toleration() {  # ns/name
+    local ref=$1
+    kubectl get pod -n "${ref%%/*}" "${ref##*/}" -o json 2>/dev/null \
+        | jq -e '[.spec.tolerations[]? |
+                  select(.key == "virtual-node.liqo.io/not-allowed")] | length == 0' \
+            >/dev/null 2>&1
+}
+
 provider_active_pods() {
+    # Match the NODE column (8th with --all-namespaces), not the whole line:
+    # grepping the line also matches the liqo-tenant-<id> namespace and its
+    # gw-/vk-<id>-* pods, which run on the CONSUMER forever - that would keep
+    # the provider permanently BUSY and the idle teardown would never fire.
     { kubectl get pods --all-namespaces -o wide 2>/dev/null \
-        | grep -- "$PROVIDER_CLUSTER_ID" \
-        | awk '$4 == "Running" || $4 == "Pending" {print $2}'; } || true
+        | awk -v node="$PROVIDER_CLUSTER_ID" \
+              '($4 == "Running" || $4 == "Pending") && $8 == node {print $2}'; } || true
 }
 
 # Demand source: pods in the offloaded namespaces that are Pending AND
@@ -678,8 +695,13 @@ tick() {
                 if ledger_suppressed "${DEMAND_IDS[$i]}"; then continue; fi
                 activated_for="$(ledger_entry_activated "${DEMAND_IDS[$i]}")"
                 if [[ -z "$activated_for" ]]; then continue; fi
-                ledger_mark_suppressed "${DEMAND_IDS[$i]}" \
-                    "still unschedulable ${STABILIZE_SEC}s after activation of $activated_for - the configured provider type cannot serve it ('mcctl demand clear' to reset)"
+                local reason
+                if pod_missing_virtual_node_toleration "${DEMAND_IDS[$i]}"; then
+                    reason="created before the provider existed (no virtual-node toleration) - it can never schedule onto ${activated_for}; recreate the workload, or install the offload admission policy: tools/consumer-setup.sh"
+                else
+                    reason="still unschedulable ${STABILIZE_SEC}s after activation of $activated_for - the configured provider type cannot serve it ('mcctl demand clear' to reset)"
+                fi
+                ledger_mark_suppressed "${DEMAND_IDS[$i]}" "$reason"
                 log "demand suppressed: ${DEMAND_IDS[$i]} (unserved by $activated_for)"
                 sup=$((sup + 1))
             done
