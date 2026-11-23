@@ -143,15 +143,17 @@ NVIDIA driver.
 Expected: the `train-gpu` log shows `Training on GPU: <device name>` and the
 loss going down. The placement report shows `train-gpu` as `OFFLOADED`.
 
-The image is `pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime`. It covers GPUs
-from `sm_75` to `sm_120` (A100, A6000, H100, H200, B200, RTX PRO 6000). Older
-or newer GPUs (V100, L40S, RTX 6000 Ada, B300/GB300) fail with a clear error;
-use a newer CUDA image for those.
+The default image `pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime` has kernels
+for `sm_75, sm_80, sm_86, sm_90, sm_100, sm_120`. CUDA runs an `sm_X.y` kernel
+on `sm_X.z` for `z >= y`, so that one image covers every GPU Verda offers:
+RTX A6000 (sm_86), RTX 6000 Ada and L40S (sm_89 via sm_86), A100 (sm_80),
+H100/H200 (sm_90), B200/B300/GB300 (sm_100/sm_103), RTX PRO 6000 (sm_120).
 
-> **NOTE:** The GPU demo should be fixed to always work with the defaults using
-any GPU, but the current CUDA defaults provided by Verda etc. just happen to 
-mismatch a bit with the PyTorch version depending on the GPU. Small fix, but 
-annoying!
+The one exception is Volta **V100** (sm_70): current CUDA 12.8 builds have no
+such kernels. The step then stops immediately with a message naming the GPU
+and the image's arch list; for a V100 provider use an older CUDA image by
+changing `base_image` in
+[pipelines/quick_demo/components.py](../pipelines/quick_demo/components.py).
 
 Troubleshooting:
 
@@ -160,8 +162,9 @@ Troubleshooting:
 - Pod stays `Pending` with `quota usage exceeded - free 0`: finished pods from
   an earlier run still hold the GPU. `run-quick-demo.sh --gpu` deletes them
   automatically; by hand: `kubectl delete pod -n kubeflow <name>`.
-- `CUDA error: no kernel image is available`: the GPU is newer than the
-  PyTorch image. Use a newer CUDA image.
+- `CUDA error: no kernel image is available` (or the component's own message
+  listing the image's archs): the image has no compatible kernels for that
+  GPU - see the arch table above (Volta V100 needs an older CUDA image).
 
 ## Files
 

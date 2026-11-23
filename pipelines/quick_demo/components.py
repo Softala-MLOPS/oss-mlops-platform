@@ -290,18 +290,34 @@ def train_gpu(
     device = torch.device("cuda")
     logger.info("Training on GPU: %s", torch.cuda.get_device_name(0))
 
-    # The GPU's compute capability must be in the image's compiled arch list.
-    # A mismatch only surfaces later as the opaque "CUDA error: no kernel
-    # image is available for execution on the device" (e.g. Blackwell sm_120
-    # with a cuda12.1 build), so check it up front.
-    capability = "sm_%d%d" % torch.cuda.get_device_capability(0)
-    if capability not in torch.cuda.get_arch_list():
+    # The image's PyTorch build must contain kernels for this GPU. A real
+    # mismatch only surfaces later as the opaque "CUDA error: no kernel image
+    # is available for execution on the device", so check it up front - but
+    # the way CUDA works: a cubin for sm_X.y runs on sm_X.z for z >= y, so
+    # sm_86 kernels are fine on Ada/L40S sm_89 and sm_100 on sm_103. Only a
+    # different major version is a genuine incompatibility (e.g. Volta
+    # sm_70, which current cu12x wheels no longer include).
+    def arch_covered(device_arch, arch_list):
+        major, minor = device_arch
+        for entry in arch_list:
+            if not entry.startswith("sm_"):
+                continue  # 'compute_XX' entries are PTX only; cubins decide
+            digits = entry[3:]
+            if digits.isdigit() and int(digits[:-1]) == major \
+                    and int(digits[-1]) <= minor:
+                return True
+        return False
+
+    capability = torch.cuda.get_device_capability(0)
+    arch_list = torch.cuda.get_arch_list()
+    if not arch_covered(capability, arch_list):
         raise RuntimeError(
-            "The GPU is %s but this PyTorch build only supports %s. The GPU "
-            "is newer than the image - use a cu12x PyTorch image built for "
-            "it (e.g. pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime). See "
+            "%s is sm_%d%d but this image's PyTorch build only has kernels "
+            "for %s, none of which is compatible (CUDA runs sm_X.y kernels "
+            "on sm_X.z for z >= y, e.g. sm_86 covers sm_89). See "
             "docs/quick-demo.md (GPU variant)."
-            % (capability, torch.cuda.get_arch_list())
+            % (torch.cuda.get_device_name(0), capability[0], capability[1],
+               arch_list)
         )
 
     def load_xy(path):

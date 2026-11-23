@@ -117,6 +117,17 @@ warn() {
     printf '%s! %s%s\n' "$C_WARN" "$*" "$C_RESET"
 }
 
+# Is the provider manager daemon (tools/multicloud-manager.sh) running? It
+# holds a flock on STATE_DIR/manager.lock for its whole life, so being able to
+# take that lock means no daemon is running. This distinguishes "nothing will
+# provision a GPU for us" from "the manager is waiting for exactly this pod".
+manager_running() {
+    local lock="${STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/mlops-multicloud}/manager.lock"
+    [[ -f "$lock" ]] || return 1
+    command -v flock >/dev/null 2>&1 || return 1
+    ! flock -n "$lock" true 2>/dev/null
+}
+
 # step: numbered banner; a blank line before it keeps the steps apart.
 step() {
     STEP=$((STEP + 1))
@@ -185,20 +196,30 @@ Run the port-forward in another terminal first:
 fi
 note "KFP UI reachable at ${KFP_UI_URL}"
 
-# The GPU train step requests one nvidia.com/gpu extended resource. Without a
-# GPU advertised on the virtual node the run would sit in Pending until the
-# timeout, so fail fast here with the fix instead.
+# The GPU train step requests one nvidia.com/gpu extended resource. If a
+# peered provider advertises no GPU the run would just sit in Pending until
+# the timeout, so fail fast - unless the provider manager is running, where
+# the pending pod IS the trigger: the manager provisions the GPU provider on
+# demand (EMPTY/DORMANT -> ACTIVATING -> READY).
 if $GPU; then
-    kubectl get node "${VIRTUAL_NODE}" >/dev/null 2>&1 \
-        || die "virtual node ${VIRTUAL_NODE} not found - peering is down (run tools/multicloud-setup.sh --gpu)"
-    GPU_AVAILABLE="$(kubectl get node "${VIRTUAL_NODE}" \
-        -o jsonpath='{.status.allocatable.nvidia\.com/gpu}' 2>/dev/null || true)"
-    if [[ -z "$GPU_AVAILABLE" || "$GPU_AVAILABLE" == "0" ]]; then
-        die "virtual node ${VIRTUAL_NODE} advertises no nvidia.com/gpu - the GPU step would hang in Pending.
-Provision the provider with 'multicloud-setup.sh --gpu' - or CREATE_KIND=gpu in tools/multicloud.conf,
-which the setup script maps onto --gpu (see docs/quick-demo.md, GPU variant)."
+    GPU_AVAILABLE=""
+    if kubectl get node "${VIRTUAL_NODE}" >/dev/null 2>&1; then
+        GPU_AVAILABLE="$(kubectl get node "${VIRTUAL_NODE}" \
+            -o jsonpath='{.status.allocatable.nvidia\.com/gpu}' 2>/dev/null || true)"
     fi
-    note "virtual node ${VIRTUAL_NODE} advertises nvidia.com/gpu=${GPU_AVAILABLE}"
+    if [[ -z "$GPU_AVAILABLE" || "$GPU_AVAILABLE" == "0" ]]; then
+        manager_running || die "no provider with a GPU is peered (virtual node ${VIRTUAL_NODE} is missing or advertises no nvidia.com/gpu) - the GPU step would hang in Pending.
+Provision it with 'multicloud-setup.sh --gpu' (or CREATE_KIND=gpu in tools/multicloud.conf), or start
+the manager (tools/mcctl.sh start) to provision it on demand (see docs/quick-demo.md, GPU variant)."
+        if [[ "${AUTO_CREATE:-true}" == "true" ]]; then
+            note "no GPU provider peered yet - the manager will provision it while the train pod stays Pending"
+        else
+            note "no GPU provider peered yet, and AUTO_CREATE=false - force it with: tools/mcctl.sh demand"
+        fi
+        note "watch: tools/mcctl.sh status (bootstrap takes ~10 min; pass --timeout-minutes 40 if needed)"
+    else
+        note "virtual node ${VIRTUAL_NODE} advertises nvidia.com/gpu=${GPU_AVAILABLE}"
+    fi
     # Liqo's ShadowPod webhook does not free the peering quota for finished
     # pods (liqo issue #3137): after a --gpu run its Succeeded/Failed pods
     # keep the nvidia.com/gpu quota used and the next run's train step is
