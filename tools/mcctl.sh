@@ -13,6 +13,8 @@ set -euo pipefail
 #   mcctl.sh demand                      activate the provider now (manual; bypasses
 #                                        AUTO_CREATE and teardown cooldowns)
 #   mcctl.sh demand clear                reset suppressed (unsatisfiable) demand
+#   mcctl.sh problem clear               clear a recorded activation problem from
+#                                        status (auto-cleared once it is resolved)
 #   mcctl.sh teardown [ACTION]           unpeer + optional VM teardown now
 #                                        (ACTION: delete-vm | power-off | unpeer;
 #                                        default: the configured IDLE_ACTION)
@@ -20,8 +22,9 @@ set -euo pipefail
 #                                        END_ACTION unless given:
 #                                        --delete-vm --power-off --unpeer --nothing
 #
-# Commands reach the manager through a spool directory (STATE_DIR/spool);
-# mcctl never writes state.json itself. Details: docs/provider-manager.md
+# Commands reach the manager through a spool directory (STATE_DIR/spool).
+# The only direct state write is 'problem clear' while the manager is stopped
+# (atomic temp file + mv). Details: docs/provider-manager.md
 # ===========================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -37,10 +40,11 @@ _config_problem() {
 }
 # The config file is mandatory for everything that acts (start/demand/
 # teardown/stop) - running on silent built-in defaults could create or delete
-# VMs with the wrong settings. Read-only paths (status/log/usage) warn and
-# fall back to defaults instead of locking the operator out.
+# VMs with the wrong settings. Read-only paths and local state maintenance
+# (status/log/problem clear/usage) warn and fall back to defaults instead of
+# locking the operator out.
 case "${1:-}" in
-    ""|status|log|-h|--help|help) : ;;
+    ""|status|log|problem|-h|--help|help) : ;;
     *)
         if [[ ! -f "$CONF" ]]; then _config_problem "not found: $CONF"
         elif [[ ! -r "$CONF" ]]; then _config_problem "not readable: $CONF"
@@ -90,6 +94,27 @@ manager_running() {
         return 1
     fi
     ! flock -n "$LOCK_FILE" true 2>/dev/null
+}
+
+# ---- problem clear ----
+# While the manager runs it owns state.json, so a clear goes through the spool
+# and is applied on the next tick. When it is stopped, edit the file
+# atomically (jq to a temp file + mv), like the manager's own persist_state.
+problem_clear_state_file() {
+    [[ -s "$STATE_FILE" ]] || die "no state file at $STATE_FILE - nothing to clear"
+    local tmp="${STATE_FILE}.tmp.$$"
+    if ! jq --argjson t "$(date +%s)" '
+        .activation_failures = 0
+        | .last_activation_error = null
+        | .last_error_at = null
+        | .history = (((.history // []) +
+              [{t:$t, msg:"activation problem cleared manually (mcctl problem clear)"}]) | .[-25:])
+    ' "$STATE_FILE" > "$tmp" 2>/dev/null; then
+        rm -f "$tmp"
+        die "could not update $STATE_FILE (is it valid JSON?)"
+    fi
+    chmod 600 "$tmp" 2>/dev/null || true
+    mv "$tmp" "$STATE_FILE"
 }
 
 # ---- status ----
@@ -147,7 +172,7 @@ show_status() {
         READY)
             echo "provider VM:  ON - connected, waiting for jobs (state: READY ${dur:+for $dur}; it bills until it is stopped)" ;;
         BUSY)
-            echo "provider VM:  ON - jobs are running on it right now (state: BUSY ${dur:+for $dur})" ;;
+            echo "provider VM:  ON - workload pods are running or pending on it (state: BUSY ${dur:+for $dur})" ;;
         DEACTIVATING)
             echo "provider VM:  TURNING OFF - unpeering/cleaning up (state: DEACTIVATING ${dur:+for $dur})" ;;
         STOPPED)
@@ -173,7 +198,8 @@ show_status() {
     if [[ "$err_at" =~ ^[0-9]+$ && "$err_at" != "0" ]]; then
         how_long_ago=", last failure $(fmt_secs "$(( nowts - err_at ))") ago"
     fi
-    if [[ "$fails" =~ ^[0-9]+$ && "$fails" != "0" ]]; then
+    if [[ "$fails" =~ ^[0-9]+$ && "$fails" != "0" \
+        && "$state" != "READY" && "$state" != "BUSY" ]]; then
         echo "problem:      ACTIVATION IS NOT WORKING - $fails failed attempt(s)$how_long_ago"
         if [[ -n "$err" ]]; then
             echo "              reason: $err"
@@ -181,17 +207,17 @@ show_status() {
         if [[ -n "$alog" ]]; then
             echo "              full setup output: cat $alog   (or: mcctl.sh log)"
         fi
-        if [[ "$state" == "READY" ]]; then
-            echo "              (activating succeeded later - resolved)"
-        elif [[ "$state" == "ACTIVATING" ]]; then
+        if [[ "$state" == "ACTIVATING" ]]; then
             echo "              (a new activation attempt is currently running)"
         fi
+        echo "              clear it manually: mcctl.sh problem clear"
     elif [[ -n "$err" && "$state" != "READY" && "$state" != "BUSY" ]]; then
         echo "problem:      recent activation problem (state: $state$how_long_ago)"
         echo "              last reason: $err"
         if [[ -n "$alog" ]]; then
             echo "              full setup output: cat $alog   (or: mcctl.sh log)"
         fi
+        echo "              clear it manually: mcctl.sh problem clear"
     fi
 
     # 3) operator-visible extras (idle/billing, cooldown)
@@ -227,25 +253,9 @@ show_status() {
         elif .activated_vm != null then "  served      \(.id)  (by \(.activated_vm))"
         else "  waiting     \(.id)" end' "$STATE_FILE"
 
-    # 4b) live demand check - what the manager's detector sees right now
-    #     (same rule as the manager: Pending pods with the Unschedulable
-    #     condition in the offloaded namespaces)
-    if command -v kubectl >/dev/null 2>&1 && kubectl get nodes >/dev/null 2>&1; then
-        local visible ns
-        visible=""
-        for ns in ${OFFLOAD_NAMESPACES:-kubeflow mlflow}; do
-            visible+="$(kubectl get pods -n "$ns" -o json 2>/dev/null \
-                | jq -r '.items[]? | select(.status.phase == "Pending") | select([(.status.conditions // [])[]? | select(.type == "PodScheduled" and .reason == "Unschedulable")] | length > 0) | "\(.metadata.namespace)/\(.metadata.name)"' 2>/dev/null || true)"
-        done
-        if [[ -n "$visible" ]]; then
-            printf 'demand check: detected right now (in %s):\n' "${OFFLOAD_NAMESPACES:-kubeflow mlflow}"
-            printf '%s\n' "$visible" | sort -u | head -n 5 | sed 's/^/              /'
-        else
-            printf 'demand check: no Pending+unschedulable pod detected in '"'"'%s'"'"' (that is what auto-activation waits for; '"'"'mcctl.sh demand'"'"' forces activation regardless)\n' "${OFFLOAD_NAMESPACES:-kubeflow mlflow}"
-        fi
-    else
-        echo "demand check: skipped (kubectl not found or consumer cluster unreachable)"
-    fi
+    # 4b) is removed on purpose: the ledger above is the demand view. Showing
+    #     a second live kubectl scan duplicated 'demand' and could disagree
+    #     with what the manager actually saw on its last tick.
 
     # 5) note (skip the old "final action:" leftovers and empty ones)
     if [[ -n "$note" && "$note" != "final action: "* ]]; then
@@ -344,6 +354,23 @@ case "$command" in
             else
                 die "manager not running - start it with: mcctl.sh start"
             fi
+        fi
+        ;;
+    problem)
+        [[ "${1:-}" == "clear" ]] || die "usage: mcctl.sh problem clear"
+        command -v jq >/dev/null 2>&1 || die "'jq' not found (install it with: tools/consumer-setup.sh)"
+        if manager_running; then
+            spool_send "problem-clear"
+            echo "the manager clears the recorded activation problem at its next tick"
+        else
+            [[ -s "$STATE_FILE" ]] || die "no state file at $STATE_FILE - nothing to clear"
+            if [[ "$(jq -r '.activation_failures // 0' "$STATE_FILE")" == "0" \
+                && -z "$(jq -r '.last_activation_error // empty' "$STATE_FILE")" ]]; then
+                echo "no recorded activation problem to clear"
+                exit 0
+            fi
+            problem_clear_state_file
+            echo "cleared the recorded activation problem in $STATE_FILE"
         fi
         ;;
     teardown)

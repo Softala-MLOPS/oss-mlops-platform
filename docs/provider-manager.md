@@ -33,8 +33,9 @@ EMPTY ─── demand (persisted, allowed) ──▶ ACTIVATING ──▶ READY
 ```
 
 States (`state.json`): `EMPTY` (no VM), `DORMANT` (VM exists but unpeered /
-powered off), `READY` (peered, no active pods), `BUSY` (active pods),
-`ACTIVATING`, `DEACTIVATING`, `STOPPED`.
+powered off), `READY` (peered, no active pods), `BUSY` (workload pods
+scheduled on the provider's virtual node), `ACTIVATING`, `DEACTIVATING`,
+`STOPPED`.
 
 ## The trigger rule: demand goes to the idle VM first
 
@@ -82,9 +83,16 @@ cooldowns and `AUTO_CREATE`, never `MAX_PROVIDERS`.
 ### Busy VMs are never torn down
 
 The idle teardown only fires after `MONITOR_IDLE_MINUTES` of zero
-Running/Pending pods on the provider. A provider running jobs stays `BUSY`
-and untouched by the timer, so jobs only ever see the VM disappear because of
-inactivity (or an explicit manual teardown).
+Running/Pending **workload pods scheduled on the provider's virtual node**. A
+provider running jobs stays `BUSY` and untouched by the timer, so jobs only
+ever see the VM disappear because of inactivity (or an explicit manual
+teardown).
+
+The check matches `spec.nodeName` exactly against the provider cluster ID.
+It does not grep the whole `kubectl get pods -o wide` line: Liqo's own tenant
+objects contain the provider ID in their namespace/name (`liqo-tenant-<id>`),
+which made an idle but correctly peered provider look busy forever. The
+standalone `monitor-verda-activity.sh` uses the same exact-node rule.
 
 ## Monitoring off
 
@@ -105,6 +113,7 @@ mcctl start                        # spawn the manager (verifies prerequisites)
 mcctl status                       # state, ledger, cooldowns, billing warnings
 mcctl demand                       # manual activation (always allowed)
 mcctl demand clear                 # reset suppressed demand
+mcctl problem clear                # clear a recorded activation problem (stopped or running)
 mcctl teardown delete-vm           # unpeer + delete now (power-off | unpeer)
 mcctl log 100                      # tail the manager log (-f to follow)
 mcctl stop                         # final teardown per END_ACTION / flag followed by exit
@@ -126,8 +135,8 @@ instead of leaving the demand pending silently:
 - Every failed activation attempt is counted and the *reason is extracted
   from the setup script's own output log* into the state file
   (`last_activation_error`, `last_error_at`, `activation_failures`).
-- `mcctl status` shows a prominent `problem:` section as long as the last
-  activation did not succeed, e.g.:
+- `mcctl status` shows a prominent `problem:` section while the recorded
+  failure is still relevant, e.g.:
 
   ```
   problem:      ACTIVATION IS NOT WORKING - 3 failed attempt(s), last failure 2m30s ago
@@ -138,6 +147,18 @@ instead of leaving the demand pending silently:
 - `mcctl log` contains the full daemon log, including the same failure
   reasons; the per-attempt output of the setup script is in
   `$STATE_DIR/activation-<timestamp>.log`.
+
+The problem is not sticky:
+
+- It clears automatically as soon as reconciliation sees the provider peered
+  and ready (the activation clearly works now) or a new activation succeeds.
+  `mcctl status` does not show the problem section for a `READY`/`BUSY`
+  provider even if an old state file still carries the fields.
+- It also clears on a deliberate `mcctl stop`, since that ends the session;
+  the reason stays in the manager history/log.
+- To clear it by hand after fixing the cause, run `mcctl problem clear`. While
+  the manager is running this goes through the command spool; when it is
+  stopped, `mcctl` updates `state.json` atomically itself.
 
 Where the different failures come from:
 
@@ -157,10 +178,12 @@ to it). It bypasses the demand-grace period, stabilization and the cooldown
 demand cannot be served at all, the ledger suppresses it after
 `STABILIZE_SEC` (`mcctl demand clear` resets).
 
-`mcctl status` shows what the manager's detector currently sees
-(`demand check:` line). If it reports no unschedulable pods while you know
-jobs are waiting, the jobs are either outside `OFFLOAD_NAMESPACES` or not yet
-in a Pending/Unschedulable state - use `mcctl demand` to activate anyway.
+`mcctl status` shows the manager's demand ledger (`demand:` line and the
+entries below it). That is the same view the manager acted on at its last
+tick; there is no separate live pod scan. If it shows no waiting pods while
+you know jobs are waiting, the jobs are either outside
+`OFFLOAD_NAMESPACES` or not yet in a Pending/Unschedulable state - use
+`mcctl demand` to activate anyway.
 
 ## Configuration
 

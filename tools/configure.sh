@@ -34,6 +34,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_CONFIG="${SCRIPT_DIR}/multicloud.conf"
 CONFIG_FILE="${MLOPS_MULTICLOUD_CONFIG:-$DEFAULT_CONFIG}"
+LIQO_VERSION_FILE="${SCRIPT_DIR}/liqo-version.conf"
+# Explicit env override for one run; captured before an older config (which may
+# still contain LIQO_VERSION) is sourced below.
+_liqo_version_override="${LIQO_VERSION:-}"
 ADVANCED=false
 NONINTERACTIVE=false
 
@@ -209,12 +213,25 @@ if [[ -f "$CONFIG_FILE" ]]; then
     IDLE_ACTION="" MAX_PROVIDERS="" CONSUMER_INSTALL="" AUTO_CREATE=""
 fi
 
+# Liqo version: one source of truth shared by the consumer and provider.
+# Applying it after the config means a LIQO_VERSION in an older generated
+# config is ignored; only an explicit environment value overrides it.
+[[ -f "$LIQO_VERSION_FILE" ]] \
+    || die "missing Liqo version file: $LIQO_VERSION_FILE"
+# shellcheck source=/dev/null
+. "$LIQO_VERSION_FILE"
+if [[ -n "$_liqo_version_override" ]]; then
+    LIQO_VERSION="$_liqo_version_override"
+fi
+unset _liqo_version_override
+[[ -n "${LIQO_VERSION:-}" ]] \
+    || die "LIQO_VERSION is empty in $LIQO_VERSION_FILE"
+
 # defaults for everything the core questions do not cover =====
 
 PROVIDER_CLUSTER_ID="${PROVIDER_CLUSTER_ID:-cluster-b}"
 PROVIDER_HOSTNAME="${PROVIDER_HOSTNAME:-cluster-b}"
 CONSUMER_CLUSTER_ID="${CONSUMER_CLUSTER_ID:-kind-mlops-platform}"
-LIQO_VERSION="${LIQO_VERSION:-v1.2.0}"
 CONSUMER_INSTALL_SCRIPT="${CONSUMER_INSTALL_SCRIPT:-${SCRIPT_DIR}/consumer-setup.sh}"
 PROVIDER_KUBECONFIG="${PROVIDER_KUBECONFIG:-${HOME}/cluster-b.yaml}"
 GPU_COUNT="${GPU_COUNT:-1}"
@@ -317,7 +334,6 @@ if $ADVANCED && ! $NONINTERACTIVE; then
     ask_text PROVIDER_CLUSTER_ID "Provider Liqo cluster-id" "$PROVIDER_CLUSTER_ID"
     ask_text PROVIDER_HOSTNAME "Provider VM hostname on Verda" "$PROVIDER_HOSTNAME"
     ask_text CONSUMER_CLUSTER_ID "Consumer Liqo cluster-id" "$CONSUMER_CLUSTER_ID"
-    ask_text LIQO_VERSION "Liqo version" "$LIQO_VERSION"
     ask_text PROVIDER_KUBECONFIG "Provider kubeconfig path" "$PROVIDER_KUBECONFIG"
     ask_num GPU_COUNT "GPUs advertised per GPU provider" "$GPU_COUNT" 1
     ask_text SSH_PUBLIC_KEY_FILE "SSH public key to register (empty = first key in ~/.ssh)" \
@@ -440,6 +456,7 @@ fi
 sumline "AUTO_CREATE" "$AUTO_CREATE"
 sumline "MAX_PROVIDERS" "$MAX_PROVIDERS"
 sumline "CONSUMER_INSTALL" "$CONSUMER_INSTALL"
+sumline "Liqo version" "$LIQO_VERSION (tools/liqo-version.conf)"
 if [[ "$CONSUMER_INSTALL" == true ]]; then
     sumline "local install script" "$CONSUMER_INSTALL_SCRIPT"
 fi
@@ -472,6 +489,9 @@ tmp_conf="$CONFIG_FILE.tmp.$$"
     printf '#\n'
     printf '# Secrets are never stored here: Verda Cloud API credentials go via\n'
     printf "# 'verda auth login' (or export VERDA_CLIENT_ID / VERDA_CLIENT_SECRET).\n"
+    printf '#\n'
+    printf '# The Liqo version is not stored here: it is centralized in\n'
+    printf '# tools/liqo-version.conf so both ends always use the same release.\n'
     printf '\n'
     printf '# --- core: organizer answers (tools/configure.sh) ---\n'
     kv CREATE_KIND "$CREATE_KIND" "gpu | cpu - instance kind of newly created provider VMs"
@@ -487,7 +507,6 @@ tmp_conf="$CONFIG_FILE.tmp.$$"
     kv PROVIDER_CLUSTER_ID "$PROVIDER_CLUSTER_ID" "Liqo cluster-id of the provider"
     kv PROVIDER_HOSTNAME "$PROVIDER_HOSTNAME" "Verda instance hostname (reused on re-runs)"
     kv CONSUMER_CLUSTER_ID "$CONSUMER_CLUSTER_ID" "Liqo cluster-id of this consumer"
-    kv LIQO_VERSION "$LIQO_VERSION"
     kv CONSUMER_INSTALL_SCRIPT "$CONSUMER_INSTALL_SCRIPT" "local installation script (consumer, cPouta)"
     kv PROVIDER_KUBECONFIG "$PROVIDER_KUBECONFIG" "where the provider kubeconfig is stored"
     printf '\n'

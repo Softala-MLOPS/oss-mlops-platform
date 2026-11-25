@@ -12,8 +12,8 @@ set -euo pipefail
 #   4. Installs k3s
 #   5. Sets up the kubeconfig and waits for the k3s API
 #   6. Exports the kubeconfig (cluster-b.yaml) with the public IP
-#   7. Installs liqoctl and Liqo, forcing both to LIQO_VERSION (a stale
-#      client/server mismatch breaks later commands with a confusing error)
+#   7. Installs liqoctl and Liqo at the central LIQO_VERSION from
+#      tools/liqo-version.conf, verifying both client and provider server
 #   8. Installs NVIDIA device plugin with correct runtimeClassName (GPU support)
 #
 # After this script runs, you still need to:
@@ -32,13 +32,32 @@ set -euo pipefail
 # Defaults can come from tools/multicloud.conf (next to this script, or via
 # MLOPS_MULTICLOUD_CONFIG); multicloud-setup.sh passes its values as env vars,
 # which win over the config either way.
-CONF="${MLOPS_MULTICLOUD_CONFIG:-$(dirname "${BASH_SOURCE[0]}")/multicloud.conf}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONF="${MLOPS_MULTICLOUD_CONFIG:-${SCRIPT_DIR}/multicloud.conf}"
+LIQO_VERSION_FILE="${SCRIPT_DIR}/liqo-version.conf"
+
+# The Liqo release is centralized in tools/liqo-version.conf. On the provider
+# that file may not be copied along with this script; multicloud-setup.sh
+# passes the same value as LIQO_VERSION, which is captured here as the one-run
+# override. A LIQO_VERSION left in an older config file is ignored.
+_liqo_version_override="${LIQO_VERSION:-}"
 if [[ -f "$CONF" ]]; then
     # shellcheck source=/dev/null
     . "$CONF"
 fi
+if [[ -f "$LIQO_VERSION_FILE" ]]; then
+    # shellcheck source=/dev/null
+    . "$LIQO_VERSION_FILE"
+elif [[ -z "$_liqo_version_override" ]]; then
+    echo "ERROR: missing Liqo version file: ${LIQO_VERSION_FILE} (and no LIQO_VERSION override)" >&2
+    exit 1
+fi
+if [[ -n "$_liqo_version_override" ]]; then
+    LIQO_VERSION="$_liqo_version_override"
+fi
+unset _liqo_version_override
+[[ -n "${LIQO_VERSION:-}" ]] || { echo "ERROR: LIQO_VERSION is empty" >&2; exit 1; }
 
-LIQO_VERSION="${LIQO_VERSION:-v1.2.0}"
 CLUSTER_ID="${CLUSTER_ID:-cluster-b}"
 ENABLE_NVIDIA_TOOLKIT="${ENABLE_NVIDIA_TOOLKIT:-false}"
 MARKER="/var/lib/verda-liqo-start.done"
@@ -48,7 +67,9 @@ log() { echo "[startup] $(date '+%H:%M:%S') $*"; }
 # ===== Liqo version helpers =====
 # liqoctl installs the chart matching its own client version, and a client
 # different from the deployed server breaks later with a confusing error.
-# Both sides are compared ignoring a leading "v".
+# Client checks use --client (no cluster needed); server checks read the Liqo
+# installed in the explicitly selected cluster. Both are compared ignoring a
+# leading "v".
 normalize_version() {
     local v=${1:-}
     v="${v#v}"
@@ -58,14 +79,16 @@ normalize_version() {
 
 liqoctl_client_version() {
     command -v liqoctl >/dev/null 2>&1 || return 1
-    liqoctl version 2>/dev/null \
+    liqoctl version --client 2>/dev/null \
         | awk '/Client version[[:space:]]*:/{print $3; exit}'
 }
 
-liqoctl_server_version() {
+liqoctl_server_version() { # [kubeconfig] - Liqo server in that cluster
     command -v liqoctl >/dev/null 2>&1 || return 1
-    local v
-    v="$(liqoctl version 2>/dev/null \
+    local kubeconfig="${1:-}" v
+    local -a args=(version)
+    [[ -n "$kubeconfig" ]] && args+=(--kubeconfig "$kubeconfig")
+    v="$(liqoctl "${args[@]}" 2>/dev/null \
         | awk '/Server version[[:space:]]*:/{print $3; exit}')" || return 1
     case "$v" in
         ""|Unknown|unknown) return 0 ;;
@@ -103,14 +126,14 @@ fi
 # matches LIQO_VERSION. A stale client/server must be repaired, not skipped.
 if [ -f "$MARKER" ]; then
     current_client="$(liqoctl_client_version || true)"
-    current_server="$(liqoctl_server_version || true)"
+    current_server="$(liqoctl_server_version /root/.kube/config || true)"
     if version_is "$current_client" "$LIQO_VERSION" \
         && version_is "$current_server" "$LIQO_VERSION"; then
         log "Setup already completed (Liqo ${LIQO_VERSION}). Delete $MARKER to re-run."
         exit 0
     fi
     log "Setup marker exists but the Liqo version is missing/out of date"
-    log "  client: ${current_client:-missing}  server: ${current_server:-unknown}  required: ${LIQO_VERSION}"
+    log "  client: ${current_client:-missing}  provider server: ${current_server:-unknown}  required: ${LIQO_VERSION}"
     log "Re-running the version enforcement (delete $MARKER to force a full re-run)."
 fi
 
@@ -236,7 +259,7 @@ log "kubeconfig exported to /root/cluster-b.yaml with public IP"
 current_client="$(liqoctl_client_version || true)"
 if ! version_is "$current_client" "$LIQO_VERSION"; then
     if [ -n "$current_client" ]; then
-        log "Replacing liqoctl ${current_client} with ${LIQO_VERSION} (client must match the Liqo server)..."
+        log "Replacing liqoctl ${current_client} with ${LIQO_VERSION} (client must match the provider Liqo server)..."
     else
         log "Installing liqoctl ${LIQO_VERSION}..."
     fi
@@ -269,13 +292,13 @@ liqoctl install k3s --cluster-id "${CLUSTER_ID}" --kubeconfig /root/.kube/config
 # Enforce the exact version on both sides: a client/server mismatch breaks
 # later Liqo commands with a confusing error instead of an obvious one.
 current_client="$(liqoctl_client_version || true)"
-current_server="$(liqoctl_server_version || true)"
+current_server="$(liqoctl_server_version /root/.kube/config || true)"
 if ! version_is "$current_client" "$LIQO_VERSION" || ! version_is "$current_server" "$LIQO_VERSION"; then
-    log "ERROR: Liqo version verification failed"
-    log "  client: ${current_client:-missing}  server: ${current_server:-unknown}  required: ${LIQO_VERSION}"
+    log "ERROR: Liqo version verification failed on the provider"
+    log "  client: ${current_client:-missing}  provider server: ${current_server:-unknown}  required: ${LIQO_VERSION}"
     exit 1
 fi
-log "Liqo ${LIQO_VERSION} verified (client and server)."
+log "Liqo ${LIQO_VERSION} verified on the provider (client and provider server)."
 
 # ===== Install NVIDIA device plugin (GPU support) =====
 # The standard device plugin yaml does not work with k3s because it runs
@@ -314,4 +337,4 @@ log ""
 log "Cluster ID: ${CLUSTER_ID}"
 log "Public IP:  ${PUBLIC_IP}"
 log "k3s:        $(kubectl get nodes -o wide 2>/dev/null | tail -1)"
-log "Liqo:       $(liqoctl version 2>/dev/null | head -1)"
+log "Liqo:       $(liqoctl version --client 2>/dev/null | head -1)"

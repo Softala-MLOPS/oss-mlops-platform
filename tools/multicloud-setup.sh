@@ -33,26 +33,43 @@ set -euo pipefail
 #   --hostname NAME   instance hostname (default: cluster-b; reused on re-runs)
 #   --spot            spot instance instead of on-demand (evictable)
 #
-# Every step is skipped when already done, so it is safe to re-run.
+# Every step is safe to re-run; the provider bootstrap re-checks the Liqo
+# version and exits immediately when it already matches.
 # Disconnect with tools/liqo-cleanup.sh --delete-vm (the VM bills until deleted).
 #
 # Shared defaults come from tools/multicloud.conf (written once by
-# tools/configure.sh); env vars override the config and the CLI flags above
-# override both.
+# tools/configure.sh); the Liqo version comes from tools/liqo-version.conf so
+# both ends always install the same release. Env vars override the config and
+# the CLI flags above override both.
 # ===========================
 
 # ===== shared config (tools/configure.sh) =====
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONF="${MLOPS_MULTICLOUD_CONFIG:-${SCRIPT_DIR}/multicloud.conf}"
+LIQO_VERSION_FILE="${SCRIPT_DIR}/liqo-version.conf"
+
+# The Liqo release is centralized in tools/liqo-version.conf. An explicit
+# environment value wins for one run; a LIQO_VERSION left in an older config
+# file is ignored so both ends always follow the same source of truth.
+_liqo_version_override="${LIQO_VERSION:-}"
 if [[ -f "$CONF" ]]; then
     # shellcheck source=/dev/null
     . "$CONF"
 fi
+[[ -f "$LIQO_VERSION_FILE" ]] \
+    || { echo "ERROR: missing Liqo version file: ${LIQO_VERSION_FILE}" >&2; exit 1; }
+# shellcheck source=/dev/null
+. "$LIQO_VERSION_FILE"
+if [[ -n "$_liqo_version_override" ]]; then
+    LIQO_VERSION="$_liqo_version_override"
+fi
+unset _liqo_version_override
+[[ -n "${LIQO_VERSION:-}" ]] \
+    || { echo "ERROR: LIQO_VERSION is empty in ${LIQO_VERSION_FILE}" >&2; exit 1; }
 
-# Adjust the following to change cluster IDs, versions, timeouts etc.
+# Adjust the following to change cluster IDs, timeouts etc.
 CLUSTER_ID="${CLUSTER_ID:-${PROVIDER_CLUSTER_ID:-cluster-b}}"  # Liqo cluster-id of the provider VM
 CONSUMER_CLUSTER_ID="${CONSUMER_CLUSTER_ID:-kind-mlops-platform}"  # Liqo cluster-id of the consumer
-LIQO_VERSION="${LIQO_VERSION:-v1.2.0}"
 OUT="${PROVIDER_KUBECONFIG:-$HOME/cluster-b.yaml}"  # where the provider kubeconfig is stored
 REMOTE_SETUP="${SCRIPT_DIR}/cluster-setup-verda.sh"
 LOCAL_SETUP="${SCRIPT_DIR}/consumer-setup.sh"  # local (consumer) installation
@@ -459,14 +476,17 @@ normalize_version() {
 
 liqoctl_client_version() {
     command -v liqoctl >/dev/null 2>&1 || return 1
-    liqoctl version 2>/dev/null \
+    # --client never contacts a cluster; this is the binary's own version.
+    liqoctl version --client 2>/dev/null \
         | awk '/Client version[[:space:]]*:/{print $3; exit}'
 }
 
-liqoctl_server_version() {
+liqoctl_server_version() { # [kubeconfig] - Liqo server in that cluster, not the provider by default
     command -v liqoctl >/dev/null 2>&1 || return 1
-    local v
-    v="$(liqoctl version 2>/dev/null \
+    local kubeconfig="${1:-}" v
+    local -a args=(version)
+    [[ -n "$kubeconfig" ]] && args+=(--kubeconfig "$kubeconfig")
+    v="$(liqoctl "${args[@]}" 2>/dev/null \
         | awk '/Server version[[:space:]]*:/{print $3; exit}')" || return 1
     case "$v" in
         ""|Unknown|unknown) return 0 ;;
@@ -513,9 +533,9 @@ require_local_installation() {
         if [[ -n "$client" ]] && version_is "$client" "$LIQO_VERSION"; then
             server="$(liqoctl_server_version || true)"
             if [[ -z "$server" ]]; then
-                problems+=("cannot determine the deployed Liqo server version")
+                problems+=("cannot determine the Liqo server version on the consumer")
             elif ! version_is "$server" "$LIQO_VERSION"; then
-                problems+=("Liqo server version ${server} does not match the required ${LIQO_VERSION}")
+                problems+=("Liqo server on the consumer is ${server}, expected ${LIQO_VERSION} (client and server must match)")
             fi
         fi
     fi
@@ -686,14 +706,17 @@ fi
 # ===== (4) provider environment (k3s + Liqo) =====
 step "setting up the provider VM"
 if run_remote "test -f ${MARKER}" 2>/dev/null; then
-    note "provider bootstrap already done (${MARKER})"
-else
-    [[ -f "$REMOTE_SETUP" ]] || die "cluster-setup-verda.sh not found at $REMOTE_SETUP"
-    scp "${SSH_OPTS[@]}" "$REMOTE_SETUP" "root@${VERDA_HOST}:${REMOTE_SCRIPT}" >/dev/null
-    run_remote "rm -f ${REMOTE_EXIT}" || true
-    run_remote "nohup bash -c 'ENABLE_NVIDIA_TOOLKIT=${GPU} LIQO_VERSION=${LIQO_VERSION} bash ${REMOTE_SCRIPT}; echo \$? > ${REMOTE_EXIT}' > ${REMOTE_LOG} 2>&1 < /dev/null & echo launched" >/dev/null
-    wait_for_provider_bootstrap
+    note "provider bootstrap marker present; re-running the version check/repair"
 fi
+# Always (re)run the remote bootstrap. It exits immediately when the provider
+# client/server already match LIQO_VERSION, and otherwise repairs/upgrades the
+# provider. This is what makes a change in tools/liqo-version.conf take effect
+# on the provider as well, instead of trusting a stale marker.
+[[ -f "$REMOTE_SETUP" ]] || die "cluster-setup-verda.sh not found at $REMOTE_SETUP"
+scp "${SSH_OPTS[@]}" "$REMOTE_SETUP" "root@${VERDA_HOST}:${REMOTE_SCRIPT}" >/dev/null
+run_remote "rm -f ${REMOTE_EXIT}" || true
+run_remote "nohup bash -c 'ENABLE_NVIDIA_TOOLKIT=${GPU} LIQO_VERSION=${LIQO_VERSION} bash ${REMOTE_SCRIPT}; echo \$? > ${REMOTE_EXIT}' > ${REMOTE_LOG} 2>&1 < /dev/null & echo launched" >/dev/null
+wait_for_provider_bootstrap
 
 # ===== (5) provider kubeconfig =====
 step "fetching the provider kubeconfig"
@@ -704,15 +727,27 @@ kubectl --kubeconfig "$OUT" get nodes >/dev/null 2>&1 \
     || die "cannot reach the provider API with $OUT"
 note "saved to $OUT"
 
-# ===== (6) Liqo on the consumer =====
+# ===== (6) Liqo version on both ends =====
+step "verifying the Liqo version on the provider"
+# liqoctl version without --client reads the Liqo server from the given
+# kubeconfig. Here that is explicitly the provider, not the consumer that
+# plain 'liqoctl version' would report from the current context.
+provider_server="$(liqoctl_server_version "$OUT" || true)"
+version_is "$provider_server" "$LIQO_VERSION" \
+    || die "provider Liqo server is '${provider_server:-unknown}', expected ${LIQO_VERSION}
+  the consumer client/server and the provider server must use the same release
+  (change tools/liqo-version.conf to move both ends together)"
+note "provider Liqo server ${provider_server} matches ${LIQO_VERSION}"
+
+# ===== (7) Liqo on the consumer =====
 step "verifying Liqo on the consumer"
 # Installing/upgrading Liqo is the local installation's job
 # (tools/consumer-setup.sh). Verify it here as well: peering must never run
 # against a missing or version-mismatched Liqo installation.
 require_local_installation
-note "Liqo ${LIQO_VERSION} is installed on the consumer"
+note "consumer Liqo server ${LIQO_VERSION} and liqoctl client match ${LIQO_VERSION}"
 
-# ===== (7) peering =====
+# ===== (8) peering =====
 clear_stale_provider_state
 step "peering the clusters"
 if kubectl get node "$CLUSTER_ID" >/dev/null 2>&1; then
@@ -725,7 +760,7 @@ else
     wait_for_virtual_node
 fi
 
-# ===== (8) namespace offloading =====
+# ===== (9) namespace offloading =====
 step "offloading namespaces"
 OFFLOAD_NAMESPACES="${OFFLOAD_NAMESPACES:-kubeflow mlflow}"
 # Namespaces in OFFLOAD_LOCAL_POD_NAMESPACES keep their pods on the consumer
@@ -764,7 +799,7 @@ if $WITH_INFERENCE; then
         --pod-offloading-strategy Local
 fi
 
-# ===== (9) GPU extras =====
+# ===== (10) GPU extras =====
 if $GPU; then
     step "advertising the provider GPU through Liqo"
     # Liqo does not automatically advertise GPUs on the virtual node. Since

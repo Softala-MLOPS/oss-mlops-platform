@@ -15,7 +15,8 @@ set -euo pipefail
 #     powered-off VM is started/re-peered (multicloud-setup.sh reuses its
 #     hostname). A NEW VM is only created when none exists and fewer than
 #     MAX_PROVIDERS exist on Verda.
-#   - Activity tracking: Running/Pending pods on the provider keep it BUSY.
+#   - Activity tracking: Running/Pending workload pods scheduled on the
+#     provider's virtual node (exact spec.nodeName match) keep it BUSY.
 #     Idle for MONITOR_IDLE_MINUTES (only when MONITOR_ENABLED=true) triggers
 #     the configured teardown via liqo-cleanup.sh (IDLE_ACTION).
 #   - Anti-loop bookkeeping: every activation is recorded against the demand
@@ -212,6 +213,27 @@ set_note() {
     st --arg n "$1" '.note = $n'
 }
 
+# The recorded activation problem (failure count + last reason) is only
+# meaningful while activation is actually failing. Clear it as soon as
+# reality proves otherwise (provider peered/ready, activation succeeded) or
+# the operator clears it manually - a resolved issue must not linger in
+# 'mcctl status' forever.
+clear_activation_problem() {  # $1 = why it is being cleared
+    local why=${1:-resolved}
+    local fails err err_at
+    fails="$(stget '.activation_failures // 0')"
+    err="$(stget '.last_activation_error // empty')"
+    err_at="$(stget '.last_error_at // 0')"
+    [[ "$fails" =~ ^[0-9]+$ ]] || fails=0
+    [[ "$err_at" =~ ^[0-9]+$ ]] || err_at=0
+    if (( fails == 0 )) && [[ -z "$err" && "$err_at" == "0" ]]; then
+        return 0
+    fi
+    st '.activation_failures = 0 | .last_activation_error = null | .last_error_at = null'
+    history "activation problem cleared (${why}; was ${fails} failed attempt(s)${err:+: ${err:0:100}})"
+    log "activation problem cleared (${why})"
+}
+
 # ===== Verda helpers (slot counting + reconciliation) =====
 
 verda_credentials_present() {
@@ -262,12 +284,20 @@ virtual_node_ready() {
         -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" == "True" ]]
 }
 
-# Running/Pending pods on the provider (the same check used by
-# monitor-verda-activity.sh): pod names whose NODE is the virtual node.
+# Running/Pending workload pods scheduled on the provider's virtual node.
+# Match spec.nodeName exactly. Do NOT grep the '-o wide' output for the
+# cluster ID: Liqo's own objects carry it in their namespace/name (e.g.
+# liqo-tenant-cluster-b), so an idle but peered provider looked BUSY.
 provider_active_pods() {
-    { kubectl get pods --all-namespaces -o wide 2>/dev/null \
-        | grep -- "$PROVIDER_CLUSTER_ID" \
-        | awk '$4 == "Running" || $4 == "Pending" {print $2}'; } || true
+    local json
+    json="$(kubectl get pods --all-namespaces -o json 2>/dev/null)" || return 0
+    [[ -n "$json" ]] || return 0
+    jq -r --arg node "$PROVIDER_CLUSTER_ID" '
+        .items[]?
+        | select((.spec.nodeName // "") == $node)
+        | select(.status.phase == "Running" or .status.phase == "Pending")
+        | "\(.metadata.namespace)/\(.metadata.name)"
+    ' <<<"$json" 2>/dev/null || true
 }
 
 # Demand source: pods in the offloaded namespaces that are Pending AND
@@ -491,6 +521,9 @@ end_session() {        # $1 final action: nothing|unpeer-only|power-off|delete-v
     # count from the FIRST stop forever.
     st --arg action "$action" --argjson t "$(now)" \
         '.stopping = $action | .state = "STOPPED" | .state_since = $t'
+    # A deliberate stop ends the session: an activation problem from it is no
+    # longer a current problem (the reason stays in the history/log).
+    clear_activation_problem "manager stopped deliberately"
     history "manager stopped (final action: $action)"
     persist_state
     log "=== manager stopped (final action: $action) ==="
@@ -506,6 +539,7 @@ reconcile() {
 
     if virtual_node_ready; then
         st --arg h "$PROVIDER_HOSTNAME" --arg st "peered" '.vm = ((.vm // {}) + {hostname:$h, status:$st})'
+        clear_activation_problem "provider is peered and ready"
         if [[ -n "$(provider_active_pods)" ]]; then
             set_state "BUSY"
         else
@@ -565,6 +599,14 @@ drain_spool() {
             demand-clear)
                 ledger_clear_suppressed
                 ;;
+            problem-clear)
+                if [[ "$(stget '.activation_failures // 0')" == "0" \
+                    && -z "$(stget '.last_activation_error // empty')" ]]; then
+                    log "problem-clear: no recorded activation problem"
+                else
+                    clear_activation_problem "cleared manually (mcctl problem clear)"
+                fi
+                ;;
             teardown)
                 case "$arg" in
                     delete-vm|power-off|unpeer-only) start_teardown "$arg" manual ;;
@@ -615,7 +657,8 @@ tick() {
             set_note "activation in progress (${alog:+log: $(basename "$alog")})"
         elif virtual_node_ready; then
             st --argjson t "$(now)" --argjson s "$STABILIZE_SEC" \
-                '.stabilize_until = ($t + $s) | .activation_failures = 0 | .last_activation_error = null | .last_error_at = null'
+                '.stabilize_until = ($t + $s)'
+            clear_activation_problem "activation succeeded"
             set_state "READY" "activation complete; stabilizing ${STABILIZE_SEC}s"
             log "activation complete: $PROVIDER_CLUSTER_ID peered; unserved-demand check in ${STABILIZE_SEC}s"
         else
