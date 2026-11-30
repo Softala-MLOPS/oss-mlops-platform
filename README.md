@@ -22,6 +22,7 @@ The above script bundles together manual steps that were in use previously. A gu
 ## Tools
 
 [configure.sh](tools/configure.sh) (one-time organizer configuration wizard)  
+[liqo-version.conf](tools/liqo-version.conf) (single source of truth for the Liqo version used by both ends)\
 [consumer-setup.sh](tools/consumer-setup.sh) (local consumer/cPouta install: jq, Verda CLI, liqoctl + Liqo)\
 [multicloud-setup.sh](tools/multicloud-setup.sh) (easy Verda cluster + peering setup)  
 [liqo-cleanup.sh](tools/liqo-cleanup.sh) (peering cleanup)  
@@ -32,7 +33,7 @@ The above script bundles together manual steps that were in use previously. A gu
 Long-running automation ([docs/provider-manager.md](docs/provider-manager.md)):
 
 [multicloud-manager.sh](tools/multicloud-manager.sh) (provider VM lifecycle manager daemon)  
-[mcctl.sh](tools/mcctl.sh) (control interface for the manager: start/status/demand/teardown/stop)
+[mcctl.sh](tools/mcctl.sh) (control interface for the manager: start/status/demand/problem/teardown/stop)
 
 ## Pipelines
 

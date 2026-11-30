@@ -89,15 +89,13 @@ IDLE_START=0
 echo "[$(date)]: Starting provider inactivity monitor (provider: ${PROVIDER}, timeout: ${TIMEOUT_MINUTES}m, poll: ${CHECK_INTERVAL_SEC}s, action: ${IDLE_ACTION})"
 
 while true; do
-  # Workload pods (Running/Pending) visible on the provider: they schedule
-  # under the offloaded namespaces and show the provider virtual node in the
-  # NODE column only (8th with --all-namespaces): matching the whole line
-  # would also hit the liqo-tenant-<id> namespace and its gw-/vk-<id>-* pods,
-  # which run on the consumer forever and would keep this monitor from ever
-  # seeing the provider idle.
-  ACTIVE_PODS=$(kubectl get pods --all-namespaces -o wide 2>/dev/null | \
-    awk -v node="${PROVIDER}" \
-        '($4 == "Running" || $4 == "Pending") && $8 == node {print $2}')
+  # Workload pods (Running/Pending) scheduled on the provider's virtual node.
+  # Match the NODE column by exact name: grepping the whole '-o wide' line also
+  # matches Liqo objects such as liqo-tenant-<provider>, making an idle provider
+  # look busy and keeping the idle timer from ever firing.
+  ACTIVE_PODS=$(kubectl get pods --all-namespaces --no-headers \
+    -o custom-columns='NS:.metadata.namespace,NAME:.metadata.name,PHASE:.status.phase,NODE:.spec.nodeName' 2>/dev/null | \
+    awk -v node="${PROVIDER}" '$4 == node && ($3 == "Running" || $3 == "Pending") {print $2}')
 
   NOW=$(date +%s)
 

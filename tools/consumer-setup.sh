@@ -29,19 +29,38 @@ set -euo pipefail
 #   --force   reinstall liqoctl and re-run the Liqo install even when the
 #             current installation already matches LIQO_VERSION.
 #
-# The script is idempotent and safe to re-run. Shared values come from
+# The script is idempotent and safe to re-run. Shared cluster values come from
 # tools/multicloud.conf (written by tools/configure.sh):
-# LIQO_VERSION, CONSUMER_CLUSTER_ID, POD_CIDR, SERVICE_CIDR.
+# CONSUMER_CLUSTER_ID, POD_CIDR, SERVICE_CIDR.
+# The Liqo version is not a per-install config value: it comes from the single
+# source of truth in tools/liqo-version.conf, so the consumer client/server and
+# the provider server always target the same release.
 # ===========================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONF="${MLOPS_MULTICLOUD_CONFIG:-${SCRIPT_DIR}/multicloud.conf}"
+LIQO_VERSION_FILE="${SCRIPT_DIR}/liqo-version.conf"
+
+# An explicit environment value wins over the shared file (tests/temporary
+# pinning). Capture it before sourcing an older config that may still contain
+# LIQO_VERSION; the shared file is applied afterwards, so the old value is
+# ignored and the version stays centralized.
+_liqo_version_override="${LIQO_VERSION:-}"
 if [[ -f "$CONF" ]]; then
     # shellcheck source=/dev/null
     . "$CONF"
 fi
+[[ -f "$LIQO_VERSION_FILE" ]] \
+    || { echo "ERROR: missing Liqo version file: ${LIQO_VERSION_FILE}" >&2; exit 1; }
+# shellcheck source=/dev/null
+. "$LIQO_VERSION_FILE"
+if [[ -n "$_liqo_version_override" ]]; then
+    LIQO_VERSION="$_liqo_version_override"
+fi
+unset _liqo_version_override
+[[ -n "${LIQO_VERSION:-}" ]] \
+    || { echo "ERROR: LIQO_VERSION is empty in ${LIQO_VERSION_FILE}" >&2; exit 1; }
 
-LIQO_VERSION="${LIQO_VERSION:-v1.2.0}"
 CONSUMER_CLUSTER_ID="${CONSUMER_CLUSTER_ID:-kind-mlops-platform}"
 POD_CIDR="${POD_CIDR:-}"
 SERVICE_CIDR="${SERVICE_CIDR:-}"
@@ -72,10 +91,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 # ===== versions =====
-# liqoctl prints "Client version: v1.2.0" / "Server version: v1.2.0" (the
-# server line is "Unknown" before Liqo is installed). Comparisons ignore the
-# leading "v" so a config value of "1.2.0" and a binary reporting "v1.2.0"
-# are the same version.
+# liqoctl version prints "Client version: v1.2.0" and, when a server is
+# reachable, "Server version: v1.2.0". The server line is whatever cluster the
+# current kubeconfig points at (the consumer here), NOT the provider. Always
+# label it accordingly and query it only when checking that cluster.
+# Comparisons ignore the leading "v" so a LIQO_VERSION of "1.2.0" and a binary
+# reporting "v1.2.0" are the same version.
 
 normalize_version() {
     local v=${1:-}
@@ -86,14 +107,17 @@ normalize_version() {
 
 liqoctl_client_version() {
     command -v liqoctl >/dev/null 2>&1 || return 1
-    liqoctl version 2>/dev/null \
+    # --client never contacts a cluster; this is the binary's own version.
+    liqoctl version --client 2>/dev/null \
         | awk '/Client version[[:space:]]*:/{print $3; exit}'
 }
 
-liqoctl_server_version() {
+liqoctl_server_version() { # [kubeconfig] - version of the Liqo server in that cluster
     command -v liqoctl >/dev/null 2>&1 || return 1
-    local v
-    v="$(liqoctl version 2>/dev/null \
+    local kubeconfig="${1:-}" v
+    local -a args=(version)
+    [[ -n "$kubeconfig" ]] && args+=(--kubeconfig "$kubeconfig")
+    v="$(liqoctl "${args[@]}" 2>/dev/null \
         | awk '/Server version[[:space:]]*:/{print $3; exit}')" || return 1
     case "$v" in
         ""|Unknown|unknown) return 0 ;;
@@ -179,14 +203,14 @@ check_local_installation() {
             problems+=("liqoctl client version ${client} does not match the required ${LIQO_VERSION}")
         fi
 
-        # Only read the server version when the client is usable; an old
-        # client may fail against a newer server with a confusing error.
+        # Only read the consumer's server version when the client is usable;
+        # an old client may fail against a newer server with a confusing error.
         if [[ -n "$client" ]] && version_is "$client" "$LIQO_VERSION"; then
             server="$(liqoctl_server_version || true)"
             if [[ -z "$server" ]]; then
-                problems+=("cannot determine the deployed Liqo server version")
+                problems+=("cannot determine the Liqo server version on the consumer")
             elif ! version_is "$server" "$LIQO_VERSION"; then
-                problems+=("Liqo server version ${server} does not match the required ${LIQO_VERSION}")
+                problems+=("Liqo server on the consumer is ${server}, expected ${LIQO_VERSION} (client and server must match)")
             fi
         fi
     fi
@@ -264,7 +288,7 @@ install_liqoctl() {
 
     if $FORCE || ! version_is "$current" "$LIQO_VERSION"; then
         if [[ -n "$current" ]]; then
-            log "replacing liqoctl ${current} with ${LIQO_VERSION} (the client must match the deployed Liqo server)"
+            log "replacing liqoctl ${current} with ${LIQO_VERSION} (the client must match the Liqo server on this cluster)"
         else
             log "installing liqoctl ${LIQO_VERSION}..."
         fi
@@ -312,7 +336,7 @@ install_liqo() {
             note "Liqo ${server} already installed on the consumer"
             return 0
         fi
-        log "Liqo server '${server:-unknown}' differs from ${LIQO_VERSION}; upgrading..."
+        log "Liqo server on the consumer '${server:-unknown}' differs from ${LIQO_VERSION}; upgrading..."
     else
         # 'liqoctl uninstall' leaves an empty namespace behind and Helm keeps
         # old CRDs, which reject fields added in newer Liqo versions. Clean
@@ -346,7 +370,7 @@ install_liqo() {
 
     server="$(liqoctl_server_version || true)"
     version_is "$server" "$LIQO_VERSION" \
-        || die "Liqo installation finished but the server reports '${server:-unknown}' instead of ${LIQO_VERSION}"
+        || die "Liqo installation finished but the server on the consumer reports '${server:-unknown}' instead of ${LIQO_VERSION}"
     note "Liqo ${server} installed on the consumer"
 }
 

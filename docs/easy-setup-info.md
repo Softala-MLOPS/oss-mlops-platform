@@ -45,16 +45,25 @@ gitignored (it is per instance); re-running the wizard regenerates it.
 [`tools/consumer-setup.sh`](../tools/consumer-setup.sh) installs the
 consumer-side parts described in the manual guide: it checks the local
 prerequisites, installs `jq` and the [Verda CLI](https://docs.verda.com/cli/)
-when missing, installs `liqoctl` at `LIQO_VERSION` (replacing a stale client
-such as 1.0.1, which breaks against the 1.2.0 server with a confusing error),
-and installs/upgrades Liqo on the consumer cluster with auto-detected pod and
-service CIDRs. It is idempotent and can be re-run at any time:
+when missing, installs `liqoctl` at the shared Liqo version (replacing a stale
+client such as 1.0.1, which breaks against the 1.2.0 server with a confusing
+error), and installs/upgrades Liqo on the consumer cluster with auto-detected
+pod and service CIDRs. It is idempotent and can be re-run at any time:
 
 ```
 ./consumer-setup.sh            # install or repair
 ./consumer-setup.sh --check    # verify only (used by multicloud-setup.sh)
 ./consumer-setup.sh --force    # reinstall even when the version matches
 ```
+
+> **Version source:** [tools/liqo-version.conf](../tools/liqo-version.conf) is
+> the single place that sets the Liqo release for both ends. The consumer
+> `liqoctl` client and consumer Liqo server, and the provider Liqo server all
+> install that version. Change it there and re-run the consumer and provider
+> setup; do not edit versions in individual scripts. `multicloud-setup.sh`
+> re-runs the provider's version check/repair and verifies the provider Liqo
+> server after fetching its kubeconfig, so a stale provider is upgraded rather
+> than silently reused.
 
 Answer **yes** to the local consumer installation question in
 `tools/configure.sh` to run it automatically, or run it once by hand before

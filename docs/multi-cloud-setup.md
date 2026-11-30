@@ -135,28 +135,34 @@ sudo cat /etc/rancher/k3s/k3s.yaml > /root/.kube/config
 
 ### 4.1 Install liqoctl (on both VMs)
 
-> **Consumer (cPouta):** run [tools/consumer-setup.sh](tools/consumer-setup.sh) instead. It installs `liqoctl` at the configured `LIQO_VERSION` and forces a stale client (for example 1.0.1 against a 1.2.0 server) to be replaced, then installs Liqo (section 4.2). The manual commands below remain the provider-side reference.
+> **Consumer (cPouta):** run [tools/consumer-setup.sh](tools/consumer-setup.sh) instead. It installs `liqoctl` at the shared Liqo version from [tools/liqo-version.conf](liqo-version.conf) and forces a stale client (for example 1.0.1 against a 1.2.0 server) to be replaced, then installs Liqo (section 4.2) at the same version. The manual commands below remain the provider-side reference, using v1.2.0 as an example.
 
 ```bash
+LIQO_VERSION="v1.2.0"   # example; use the value from tools/liqo-version.conf
+
 curl --fail -LS \
-  "https://github.com/liqotech/liqo/releases/download/v1.2.0/liqoctl-linux-amd64.tar.gz" \
+  "https://github.com/liqotech/liqo/releases/download/${LIQO_VERSION}/liqoctl-linux-amd64.tar.gz" \
   | tar -xz
 
 sudo install -o root -g root -m 0755 liqoctl /usr/local/bin/liqoctl
 ```
 
-Verify:
+Verify the client (no cluster needed):
 
 ```bash
-liqoctl version
+liqoctl version --client
 ```
 
-Expected output (Server version appears after installing Liqo, see below):
+Expected output:
 
 ```
 Client version: v1.2.0
-Server version: Unknown
 ```
+
+`liqoctl version` without `--client` additionally reads the Liqo server from
+the **current kubeconfig** (the local/consumer cluster, or the provider when
+`--kubeconfig cluster-b.yaml` is used). It does not report the peer's version;
+do not treat that line as the provider version unless you pointed it there.
 
 ### 4.2 Install Liqo (OSS-MLOps Platform)
 
