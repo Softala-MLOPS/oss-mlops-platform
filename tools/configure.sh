@@ -332,7 +332,7 @@ if $ADVANCED && ! $NONINTERACTIVE; then
     ask_text POD_CIDR "Consumer pod CIDR (empty = auto-detect)" "$POD_CIDR"
     ask_text SERVICE_CIDR "Consumer service CIDR (empty = auto-detect)" "$SERVICE_CIDR"
     ask_num BOOTSTRAP_TIMEOUT "Provider bootstrap timeout (seconds)" "$BOOTSTRAP_TIMEOUT" 1
-    ask_num PEER_TIMEOUT "Virtual-node wait timeout (seconds)" "$PEER_TIMEOUT" 1
+    ask_num PEER_TIMEOUT "Liqo peering + virtual-node wait timeout (seconds)" "$PEER_TIMEOUT" 1
     ask_num VM_READY_WAIT "VM-creation wait timeout (seconds)" "$VM_READY_WAIT" 1
     ask_num PROVIDER_SSH_WAIT "SSH answer wait timeout (seconds)" "$PROVIDER_SSH_WAIT" 1
     ask_text OFFLOAD_NAMESPACES "Namespaces to offload (space-separated)" "$OFFLOAD_NAMESPACES"
@@ -512,7 +512,7 @@ tmp_conf="$CONFIG_FILE.tmp.$$"
     printf '\n'
     printf '# --- timeouts (seconds) ---\n'
     kv BOOTSTRAP_TIMEOUT "$BOOTSTRAP_TIMEOUT" "provider k3s+Liqo bootstrap"
-    kv PEER_TIMEOUT "$PEER_TIMEOUT" "Liqo virtual node becoming Ready"
+    kv PEER_TIMEOUT "$PEER_TIMEOUT" "Liqo peering + virtual node becoming Ready (bounds liqoctl peer)"
     kv VM_READY_WAIT "$VM_READY_WAIT" "created VM reaching running state"
     kv PROVIDER_SSH_WAIT "$PROVIDER_SSH_WAIT" "SSH answering on a fresh VM"
     printf '\n'

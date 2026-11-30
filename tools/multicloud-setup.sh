@@ -717,6 +717,38 @@ step "verifying Liqo on the consumer"
 require_local_installation
 note "Liqo ${LIQO_VERSION} is installed on the consumer"
 
+# Fail fast when Liqo peered against a DIFFERENT provider endpoint than the
+# kubeconfig we just fetched. This happens after a provider VM is recreated:
+# Liqo keeps the previous endpoint in its own state, writes it into the
+# ForeignCluster/tenant kubeconfig, and then waits forever for a
+# ResourceSlice authentication that can never arrive (the old IP is dead).
+verify_peered_endpoint() {
+    local expected actual i
+    expected="$(kubectl config view --kubeconfig "$OUT" --minify \
+        -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null || true)"
+    if [[ -z "$expected" ]]; then
+        note "could not read the provider API server from ${OUT}, skipping the endpoint check"
+        return 0
+    fi
+    actual=""
+    for i in $(seq 1 15); do   # the status is filled asynchronously (~30s max)
+        actual="$(kubectl get foreignclusters.core.liqo.io "$CLUSTER_ID" \
+            -o jsonpath='{.status.apiServerUrl}' 2>/dev/null || true)"
+        [[ -n "$actual" ]] && break
+        sleep 2
+    done
+    if [[ -z "$actual" ]]; then
+        note "Liqo has not reported the peering endpoint yet (continuing)"
+        return 0
+    fi
+    if [[ "${actual%/}" != "${expected%/}" ]]; then
+        die "peering points at ${actual} but the provider API is ${expected}
+  Liqo reused a stale endpoint for '${CLUSTER_ID}' (usual after the provider VM was recreated).
+  Clean the peering and retry:  tools/liqo-cleanup.sh  &&  tools/multicloud-setup.sh"
+    fi
+    note "peering endpoint verified: ${actual}"
+}
+
 # ===== (7) peering =====
 clear_stale_provider_state
 step "peering the clusters"
@@ -731,12 +763,20 @@ else
     # and the webhook rejects reflected pods asking for a resource the quota
     # does not list ("... quota limit not found for this peering"). Keys not
     # listed here still get the provider's default quota values.
+    # 'liqoctl peer' waits for the ResourceSlice authentication indefinitely and
+    # never fails by itself - a stale endpoint (see below) or a provider that
+    # never answers leaves the manager in ACTIVATING forever. Bound it.
     if $GPU; then
-        liqoctl peer --remote-kubeconfig "$OUT" \
-            --resource="nvidia.com/gpu=${GPU_COUNT}"
+        timeout "$PEER_TIMEOUT" liqoctl peer --remote-kubeconfig "$OUT" \
+            --resource="nvidia.com/gpu=${GPU_COUNT}" \
+            || die "peering did not complete within ${PEER_TIMEOUT}s (see the output above)
+  a stale peering endpoint is the usual cause: tools/liqo-cleanup.sh, then re-run"
     else
-        liqoctl peer --remote-kubeconfig "$OUT"
+        timeout "$PEER_TIMEOUT" liqoctl peer --remote-kubeconfig "$OUT" \
+            || die "peering did not complete within ${PEER_TIMEOUT}s (see the output above)
+  a stale peering endpoint is the usual cause: tools/liqo-cleanup.sh, then re-run"
     fi
+    verify_peered_endpoint
     wait_for_virtual_node
 fi
 
