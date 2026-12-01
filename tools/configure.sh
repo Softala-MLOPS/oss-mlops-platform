@@ -26,9 +26,12 @@ set -euo pipefail
 #
 # Secrets are never written to the config: Verda API credentials live via
 # 'verda auth login' or VERDA_CLIENT_ID / VERDA_CLIENT_SECRET.
-# The script only writes files itself. With CONSUMER_INSTALL=true it then
-# activates the local consumer installation (tools/consumer-setup.sh), which
-# installs/updates jq, the Verda CLI, liqoctl and Liqo on this machine.
+#
+# The local consumer installation question comes first. With
+# CONSUMER_INSTALL=true, tools/consumer-setup.sh runs immediately - before the
+# remaining questions - so later parts of the wizard can rely on jq and the
+# Verda CLI being present. The wizard then continues and writes the config.
+# The script otherwise only writes files itself.
 # ===========================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -267,36 +270,66 @@ DEMAND_GRACE_SEC="${DEMAND_GRACE_SEC:-60}"
 STABILIZE_SEC="${STABILIZE_SEC:-120}"
 TEARDOWN_COOLDOWN_SEC="${TEARDOWN_COOLDOWN_SEC:-30}"
 END_ACTION="${END_ACTION:-ask}"
-TICK_INTERVAL_SEC="${TICK_INTERVAL_SEC:-30}"
+TICK_INTERVAL_SEC="${TICK_INTERVAL_SEC:-15}"
 STATE_DIR="${STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/mlops-multicloud}"
+
+# Run the local consumer installation. Called immediately after the first
+# question (and before the rest of the wizard): later questions/features may
+# use the Verda CLI or jq that this installs.
+run_consumer_install() {
+    [[ -f "$CONSUMER_INSTALL_SCRIPT" ]] \
+        || die "local consumer install script not found: $CONSUMER_INSTALL_SCRIPT"
+    log "installing the local consumer tools before continuing..."
+    if ! MLOPS_MULTICLOUD_CONFIG="$CONFIG_FILE" bash "$CONSUMER_INSTALL_SCRIPT"; then
+        die "local consumer installation failed (see the output above); fix the error and re-run:
+  MLOPS_MULTICLOUD_CONFIG='$CONFIG_FILE' bash '$CONSUMER_INSTALL_SCRIPT'"
+    fi
+    # The installer runs in its own process, so its PATH export does not reach
+    # this wizard. The Verda CLI lands in ~/.local/bin; add that directory here
+    # so later questions/features can use 'verda' immediately.
+    case ":${PATH}:" in
+        *":${HOME}/.local/bin:"*) ;;
+        *) [[ -d "${HOME}/.local/bin" ]] && export PATH="${HOME}/.local/bin:${PATH}" ;;
+    esac
+    note "local consumer installation complete; continuing with configuration"
+}
 
 # core questions =====
 
 echo
 echo "${C_HEAD}=== multi-cloud setup configuration ===${C_RESET}"
 note "writes all shared defaults to ${C_VAL}${CONFIG_FILE}${C_RESET}"
-note "run this once per consumer (cPouta) instance; Enter accepts any [default]"
+note "run this once per consumer instance; Enter accepts any [default]"
 echo
 
 # Numbered core questions so they stay easy to tell apart from notes/warnings.
-ask_choice CREATE_KIND "(1/6) What kind of provider instances should be created?" "" \
-    gpu "GPU accelerator provider (hackathon / real workloads; also installs the NVIDIA toolkit)" \
-    cpu "CPU provider (cheap all-purpose / for testing)"
+ask_yn CONSUMER_INSTALL "(1/6) Run the consumer installation now, before continuing with this wizard?" \
+    "${CONSUMER_INSTALL:-false}"
+if [[ "$CONSUMER_INSTALL" == true ]]; then
+    note "the local installation runs now, before the remaining questions:"
+    note "  ${C_VAL}${CONSUMER_INSTALL_SCRIPT}${C_RESET}"
+    note "it installs/updates jq, the Verda CLI and liqoctl, then Liqo on the consumer cluster"
+    run_consumer_install
+fi
 
-ask_choice CREATE_PRICING "(2/6) How should provider VMs be billed?" "" \
+ask_choice CREATE_KIND "(2/6) What kind of provider instances should be created?" "" \
+    gpu "GPU accelerator provider (real workloads; also installs the NVIDIA toolkit)" \
+    cpu "CPU provider (cheap all-purpose / testing)"
+
+ask_choice CREATE_PRICING "(3/6) How should provider VMs be billed?" "" \
     on-demand "reliable; billed for as long as it exists ${C_HEAD}(recommended)${C_RESET}" \
-    spot "cheapest; evictable instances (short tests only)"
+    spot "cheapest; may be evicted by Verda at any time"
 
-ask_yn AUTO_CREATE "(3/6) If jobs stay pending (demand), activate the provider automatically? (jobs never influence WHAT is created - only this config does; false = manual 'mcctl demand' only)" \
+ask_yn AUTO_CREATE "(4/6) Activate the provider instances automatically on demand when needed? (false = manual 'mcctl demand' only)" \
     true
 if [[ "$AUTO_CREATE" == true ]]; then
     note "demands that the created provider cannot serve are suppressed automatically"
     note "('tools/mcctl.sh demand clear' resets them); a teardown cooldown applies after teardown"
 else
-    note "manual-only: nothing activates a provider unless 'tools/mcctl.sh demand' is used"
+    note "manual-only: provider VM's must be created manually with 'tools/mcctl.sh demand'"
 fi
 
-ask_yn MONITOR_ENABLED "(4/6) Run the idle teardown (VM comes down when the provider has no activity)?" \
+ask_yn MONITOR_ENABLED "(5/6) Run the idle teardown (VMs come down automatically after a certain duration of idleness)?" \
     "${MONITOR_ENABLED:-true}"
 if [[ "$MONITOR_ENABLED" == true ]]; then
     ask_num MONITOR_IDLE_MINUTES "Idle minutes before acting" \
@@ -304,26 +337,17 @@ if [[ "$MONITOR_ENABLED" == true ]]; then
     ask_choice IDLE_ACTION "What to do when a provider has been idle long enough?" "" \
         delete-vm "DELETE the provider VM and its volumes - billing stops ${C_HEAD}(recommended)${C_RESET}" \
         power-off "power the VM off - quicker reuse, but the VM KEEPS billing" \
-        unpeer-only "only unpeer; the VM is left as it is"
+        unpeer-only "only unpeer; the VM is left as it is and must be manually deleted"
 else
     MONITOR_IDLE_MINUTES="${MONITOR_IDLE_MINUTES:-10}"
     IDLE_ACTION="${IDLE_ACTION:-delete-vm}"
 fi
 
-ask_num MAX_PROVIDERS "(5/6) How many provider VMs may exist at the same time" \
+ask_num MAX_PROVIDERS "(6/6) How many provider VMs may exist at the same time" \
     "${MAX_PROVIDERS:-1}" 1
 if (( MAX_PROVIDERS > 1 )); then
     warn "MAX_PROVIDERS=${MAX_PROVIDERS}: running several providers at once is not supported yet;"
     warn "the current scripts peer exactly one provider VM (the limit is enforced later)."
-fi
-
-ask_yn CONSUMER_INSTALL "(6/6) Run the local consumer (cPouta) installation after this? (jq + Verda CLI + liqoctl + Liqo)" \
-    "${CONSUMER_INSTALL:-false}"
-if [[ "$CONSUMER_INSTALL" == true ]]; then
-    note "the local installation will run at the end of this wizard:"
-    note "  ${C_VAL}${CONSUMER_INSTALL_SCRIPT}${C_RESET}"
-    note "it installs/updates jq, the Verda CLI and liqoctl, then Liqo on the consumer"
-    note "cluster; it is also safe to run later by hand."
 fi
 
 # advanced questions (only with --advanced) =====
@@ -335,7 +359,7 @@ if $ADVANCED && ! $NONINTERACTIVE; then
     ask_text PROVIDER_HOSTNAME "Provider VM hostname on Verda" "$PROVIDER_HOSTNAME"
     ask_text CONSUMER_CLUSTER_ID "Consumer Liqo cluster-id" "$CONSUMER_CLUSTER_ID"
     ask_text PROVIDER_KUBECONFIG "Provider kubeconfig path" "$PROVIDER_KUBECONFIG"
-    ask_num GPU_COUNT "GPUs advertised per GPU provider" "$GPU_COUNT" 1
+    ask_num GPU_COUNT "GPUs advertised per GPU provider (1, 2, 4, 8)" "$GPU_COUNT" 1
     ask_text SSH_PUBLIC_KEY_FILE "SSH public key to register (empty = first key in ~/.ssh)" \
         "$SSH_PUBLIC_KEY_FILE"
     ask_text INSTANCE_TYPE "Verda instance type (empty = cheapest >= vCPU/RAM below)" \
@@ -455,11 +479,13 @@ if [[ "$MONITOR_ENABLED" == true ]]; then
 fi
 sumline "AUTO_CREATE" "$AUTO_CREATE"
 sumline "MAX_PROVIDERS" "$MAX_PROVIDERS"
-sumline "CONSUMER_INSTALL" "$CONSUMER_INSTALL"
-sumline "Liqo version" "$LIQO_VERSION (tools/liqo-version.conf)"
 if [[ "$CONSUMER_INSTALL" == true ]]; then
+    sumline "CONSUMER_INSTALL" "true (completed at the start)"
     sumline "local install script" "$CONSUMER_INSTALL_SCRIPT"
+else
+    sumline "CONSUMER_INSTALL" "false"
 fi
+sumline "Liqo version" "$LIQO_VERSION (tools/liqo-version.conf)"
 sumline "config file" "$CONFIG_FILE"
 echo
 
@@ -501,13 +527,13 @@ tmp_conf="$CONFIG_FILE.tmp.$$"
     kv MONITOR_IDLE_MINUTES "$MONITOR_IDLE_MINUTES" "idle minutes before the after-idle action"
     kv IDLE_ACTION "$IDLE_ACTION" "delete-vm | power-off | unpeer-only"
     kv MAX_PROVIDERS "$MAX_PROVIDERS" "hard limit of concurrently existing provider VMs"
-    kv CONSUMER_INSTALL "$CONSUMER_INSTALL" "run the local consumer (cPouta) installation from configure.sh"
+    kv CONSUMER_INSTALL "$CONSUMER_INSTALL" "run the local consumer installation before the wizard's other questions"
     printf '\n'
     printf '# --- clusters ---\n'
     kv PROVIDER_CLUSTER_ID "$PROVIDER_CLUSTER_ID" "Liqo cluster-id of the provider"
     kv PROVIDER_HOSTNAME "$PROVIDER_HOSTNAME" "Verda instance hostname (reused on re-runs)"
     kv CONSUMER_CLUSTER_ID "$CONSUMER_CLUSTER_ID" "Liqo cluster-id of this consumer"
-    kv CONSUMER_INSTALL_SCRIPT "$CONSUMER_INSTALL_SCRIPT" "local installation script (consumer, cPouta)"
+    kv CONSUMER_INSTALL_SCRIPT "$CONSUMER_INSTALL_SCRIPT" "local installation script (consumer)"
     kv PROVIDER_KUBECONFIG "$PROVIDER_KUBECONFIG" "where the provider kubeconfig is stored"
     printf '\n'
     printf '# --- offloading ---\n'
@@ -563,14 +589,7 @@ log "config written to ${C_VAL}${CONFIG_FILE}${C_RESET}"
 
 echo
 if [[ "$CONSUMER_INSTALL" == true ]]; then
-    [[ -f "$CONSUMER_INSTALL_SCRIPT" ]] \
-        || die "local consumer install script not found: $CONSUMER_INSTALL_SCRIPT"
-    log "activating the local consumer (cPouta) installation..."
-    if ! MLOPS_MULTICLOUD_CONFIG="$CONFIG_FILE" bash "$CONSUMER_INSTALL_SCRIPT"; then
-        die "local consumer installation failed (see the output above); fix the error and re-run:
-  MLOPS_MULTICLOUD_CONFIG='$CONFIG_FILE' bash '$CONSUMER_INSTALL_SCRIPT'"
-    fi
-    note "local consumer installation complete"
+    note "the local consumer installation was completed at the start of this wizard"
 else
     note "local installation not requested; run tools/consumer-setup.sh before the setup scripts."
 fi

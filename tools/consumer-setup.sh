@@ -204,15 +204,15 @@ check_local_installation() {
         if [[ -n "$client" ]] && version_is "$client" "$LIQO_VERSION"; then
             server="$(liqoctl_server_version || true)"
             if [[ -z "$server" ]]; then
-                problems+=("cannot determine the Liqo server version on the consumer")
+                problems+=("cannot determine the Liqo server version on consumer")
             elif ! version_is "$server" "$LIQO_VERSION"; then
-                problems+=("Liqo server on the consumer is ${server}, expected ${LIQO_VERSION} (client and server must match)")
+                problems+=("Liqo server on consumer is ${server}, expected ${LIQO_VERSION} (client and server must match)")
             fi
         fi
     fi
 
     if (( ${#problems[@]} > 0 )); then
-        echo "ERROR: the local installation (consumer, cPouta) is missing or out of date:" >&2
+        echo "ERROR: the local installation is missing or out of date:" >&2
         printf '  - %s\n' "${problems[@]}" >&2
         printf '  run: %s\n' "${SCRIPT_DIR}/consumer-setup.sh" >&2
         printf '  or enable CONSUMER_INSTALL=true in tools/multicloud.conf / tools/configure.sh\n' >&2
@@ -332,7 +332,7 @@ install_liqo() {
             note "Liqo ${server} already installed on the consumer"
             return 0
         fi
-        log "Liqo server on the consumer '${server:-unknown}' differs from ${LIQO_VERSION}; upgrading..."
+        log "Liqo server on consumer '${server:-unknown}' differs from ${LIQO_VERSION}; upgrading..."
     else
         # 'liqoctl uninstall' leaves an empty namespace behind and Helm keeps
         # old CRDs, which reject fields added in newer Liqo versions. Clean
@@ -374,7 +374,7 @@ install_liqo() {
 
 if $CHECK_ONLY; then
     check_local_installation
-    note "local installation (consumer, cPouta) is present: jq, Verda CLI, liqoctl and Liqo ${LIQO_VERSION}"
+    note "local installation on the consumer is present: jq, Verda CLI, liqoctl and Liqo ${LIQO_VERSION}"
     exit 0
 fi
 
@@ -383,7 +383,7 @@ install_jq
 install_verda_cli
 install_liqoctl
 
-step "checking cluster access (consumer, cPouta)"
+step "checking cluster access on the consumer"
 require_cluster
 
 step "installing/checking Liqo on the consumer"
@@ -391,4 +391,4 @@ install_liqo
 
 step "verifying the local installation"
 check_local_installation
-note "local installation (consumer, cPouta) is ready (jq, Verda CLI, liqoctl and Liqo ${LIQO_VERSION})"
+note "local installation is ready (jq, Verda CLI, liqoctl and Liqo ${LIQO_VERSION})"
