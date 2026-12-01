@@ -25,11 +25,14 @@ Replace the manual multi-cloud setup with one command and ultimately have cluste
 ### One-time configuration
 
 Run [`tools/configure.sh`](../tools/configure.sh) once per consumer instance
-before the setup scripts. It asks a handful of organizer-facing questions -
-what kind of provider instances should be created (CPU/GPU), how they are
-billed (on-demand/spot), whether an idle monitor should tear providers down
-(and after how long, and how), how many provider VMs may exist and whether
-the local consumer installation should run - and writes everything, including
+before the setup scripts. Its first question is whether to run the local
+consumer installation (jq, the Verda CLI, `liqoctl` and Liqo); answering yes
+runs [`tools/consumer-setup.sh`](../tools/consumer-setup.sh) immediately,
+before the remaining questions, so later steps can rely on the Verda CLI being
+available. It then asks the organizer-facing questions - what kind of provider
+instances should be created (CPU/GPU), how they are billed (on-demand/spot),
+whether an idle monitor should tear providers down (and after how long, and
+how), and how many provider VMs may exist - and writes everything, including
 all developer-facing defaults, to `tools/multicloud.conf`. Every tool in
 `tools/` reads that file; precedence is
 
@@ -65,11 +68,12 @@ pod and service CIDRs. It is idempotent and can be re-run at any time:
 > server after fetching its kubeconfig, so a stale provider is upgraded rather
 > than silently reused.
 
-Answer **yes** to the local consumer installation question in
-`tools/configure.sh` to run it automatically, or run it once by hand before
-`multicloud-setup.sh`. `multicloud-setup.sh` no longer installs consumer
-tools: if the local installation is missing or out of date it stops with
-instructions before creating a billable provider VM.
+The local consumer installation is the **first** question in
+`tools/configure.sh`; answering yes runs it immediately, before the rest of
+the wizard. You can also run it once by hand before `multicloud-setup.sh`.
+`multicloud-setup.sh` no longer installs consumer tools: if the local
+installation is missing or out of date it stops with instructions before
+creating a billable provider VM.
 
 ### Provisioning the VM automatically
 
