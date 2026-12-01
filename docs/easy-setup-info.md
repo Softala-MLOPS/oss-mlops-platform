@@ -29,12 +29,19 @@ before the setup scripts. Its first question is whether to run the local
 consumer installation (jq, the Verda CLI, `liqoctl` and Liqo); answering yes
 runs [`tools/consumer-setup.sh`](../tools/consumer-setup.sh) immediately,
 before the remaining questions, so later steps can rely on the Verda CLI being
-available. It then asks the organizer-facing questions - what kind of provider
-instances should be created (CPU/GPU), how they are billed (on-demand/spot),
-whether an idle monitor should tear providers down (and after how long, and
-how), and how many provider VMs may exist - and writes everything, including
-all developer-facing defaults, to `tools/multicloud.conf`. Every tool in
-`tools/` reads that file; precedence is
+available. Whether or not that installation ran, the wizard then requires the
+Verda CLI and asks whether to set up its API credentials (default yes):
+answering yes runs the interactive `verda auth login` wizard (create an API
+key under **Credentials > Cloud API credentials** in the Verda console, then
+enter the profile name, API base URL, client ID and client secret) and verifies
+the result with `verda status`. If the existing credentials already work, the
+wizard keeps them and skips `verda auth login`. It then asks the organizer-facing
+questions -
+what kind of provider instances should be created (CPU/GPU), how they are
+billed (on-demand/spot), whether an idle monitor should tear providers down
+(and after how long, and how), and how many provider VMs may exist - and writes
+everything, including all developer-facing defaults, to
+`tools/multicloud.conf`. Every tool in `tools/` reads that file; precedence is
 
     built-in defaults < tools/multicloud.conf < environment < CLI flags
 
@@ -71,9 +78,12 @@ pod and service CIDRs. It is idempotent and can be re-run at any time:
 The local consumer installation is the **first** question in
 `tools/configure.sh`; answering yes runs it immediately, before the rest of
 the wizard. You can also run it once by hand before `multicloud-setup.sh`.
-`multicloud-setup.sh` no longer installs consumer tools: if the local
-installation is missing or out of date it stops with instructions before
-creating a billable provider VM.
+After it (or when it is skipped), the wizard stops if the Verda CLI is missing
+so the local installation can be completed first. The second question offers
+to configure Verda API credentials with `verda auth login`; answering no keeps
+the current credentials and continues. `multicloud-setup.sh` no longer installs
+consumer tools: if the local installation is missing or out of date it stops
+with instructions before creating a billable provider VM.
 
 ### Provisioning the VM automatically
 

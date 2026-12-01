@@ -75,7 +75,7 @@ These are all the technologies added for multi-cloud support:
 
 No additional cluster setup. Only requirement: the OSS-MLOPS Platform repository is cloned and installed (see [Prerequisites](#2-prerequisites)).
 
-The local consumer installation (jq and the Verda CLI, plus liqoctl + Liqo in sections 4.1 and 4.2 below) is automated by [tools/consumer-setup.sh](tools/consumer-setup.sh). Run it before `multicloud-setup.sh`, or answer yes to the first question in `tools/configure.sh`, which runs it immediately before asking the remaining configuration questions.
+The local consumer installation (jq and the Verda CLI, plus liqoctl + Liqo in sections 4.1 and 4.2 below) is automated by [tools/consumer-setup.sh](tools/consumer-setup.sh). Run it before `multicloud-setup.sh`, or answer yes to the first question in `tools/configure.sh`, which runs it immediately before asking the remaining configuration questions. The same wizard then offers to configure Verda API credentials with `verda auth login` and verifies them with `verda status`.
 
 ### 3.2 Provider cluster (Verda VM)
 

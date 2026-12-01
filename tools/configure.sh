@@ -30,8 +30,11 @@ set -euo pipefail
 # The local consumer installation question comes first. With
 # CONSUMER_INSTALL=true, tools/consumer-setup.sh runs immediately - before the
 # remaining questions - so later parts of the wizard can rely on jq and the
-# Verda CLI being present. The wizard then continues and writes the config.
-# The script otherwise only writes files itself.
+# Verda CLI being present. Whether or not it ran, the wizard then requires the
+# Verda CLI, optionally runs 'verda auth login' to store API credentials, and
+# verifies them with 'verda status' before asking the remaining questions. The
+# wizard then continues and writes the config. The script otherwise only
+# writes files itself.
 # ===========================
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -294,6 +297,83 @@ run_consumer_install() {
     note "local consumer installation complete; continuing with configuration"
 }
 
+# ===== Verda CLI / API credentials =====
+
+VERDA_BIN=""
+
+# Print the Verda CLI path, accepting both PATH and the ~/.local/bin install
+# location used by tools/consumer-setup.sh. type -aP skips a shell function
+# named "verda" and only searches PATH.
+verda_bin() {
+    local bin
+    if bin="$(type -aP verda 2>/dev/null | head -n1)" && [[ -n "$bin" ]]; then
+        printf '%s' "$bin"
+        return 0
+    fi
+    if [[ -x "${HOME}/.local/bin/verda" ]]; then
+        printf '%s' "${HOME}/.local/bin/verda"
+        return 0
+    fi
+    return 1
+}
+
+# The Verda CLI is required even when the user does not want to configure API
+# credentials: the local installation is incomplete without it. Stop before
+# asking/writing anything so the user can install it first.
+require_verda_cli() {
+    VERDA_BIN="$(verda_bin)" || die "the Verda CLI is not installed; install it before configuring:
+  run:  ${CONSUMER_INSTALL_SCRIPT}
+  then re-run: ${BASH_SOURCE[0]}"
+    case ":${PATH}:" in
+        *":${HOME}/.local/bin:"*) ;;
+        *) if [[ "$VERDA_BIN" == "${HOME}/.local/bin/verda" ]]; then
+               export PATH="${HOME}/.local/bin:${PATH}"
+           fi ;;
+    esac
+    note "Verda CLI found: ${VERDA_BIN}"
+}
+
+# Return 0 when 'verda status' shows the real account dashboard. Its output is
+# printed either way so the user can see why it failed. Some CLI builds exit 0
+# while printing an auth error, so the text is checked as well.
+verda_status_ok() {
+    local out rc
+    if out="$("$VERDA_BIN" status 2>&1)"; then
+        rc=0
+    else
+        rc=$?
+    fi
+    printf '%s\n' "$out"
+    (( rc == 0 )) || return 1
+    case "${out,,}" in
+        *"no credentials configured"*|*"auth_error"*|*"unauthorized"*|*"authentication failed"*|*"not logged in"*)
+            return 1 ;;
+    esac
+    return 0
+}
+
+# Run the interactive 'verda auth login' wizard (profile name, API base URL,
+# client ID, client secret), then verify the result with 'verda status'. When
+# the existing credentials already work, keep them and skip the wizard.
+setup_verda_credentials() {
+    if verda_status_ok; then
+        note "an existing working Verda API key is already in use; skipping 'verda auth login'"
+        return 0
+    fi
+    note "starting 'verda auth login'; create an API key in the Verda console first:"
+    note "  https://console.verda.com > Credentials > Cloud API credentials"
+    note "the wizard asks for a profile name, the API base URL, the client ID and the client secret"
+    if ! "$VERDA_BIN" auth login; then
+        warn "'verda auth login' did not complete successfully"
+    fi
+    if verda_status_ok; then
+        note "Verda API credentials are working ('verda status' succeeded)"
+        return 0
+    fi
+    warn "Verda API credentials are still not working ('verda status' failed; see output above)"
+    return 1
+}
+
 # core questions =====
 
 echo
@@ -303,7 +383,7 @@ note "run this once per consumer instance; Enter accepts any [default]"
 echo
 
 # Numbered core questions so they stay easy to tell apart from notes/warnings.
-ask_yn CONSUMER_INSTALL "(1/6) Run the consumer installation now, before continuing with this wizard?" \
+ask_yn CONSUMER_INSTALL "(1/7) Run the consumer installation now, before continuing with this wizard?" \
     "${CONSUMER_INSTALL:-false}"
 if [[ "$CONSUMER_INSTALL" == true ]]; then
     note "the local installation runs now, before the remaining questions:"
@@ -312,15 +392,37 @@ if [[ "$CONSUMER_INSTALL" == true ]]; then
     run_consumer_install
 fi
 
-ask_choice CREATE_KIND "(2/6) What kind of provider instances should be created?" "" \
+# The Verda CLI is needed regardless of the installation answer.
+require_verda_cli
+
+if $NONINTERACTIVE; then
+    VERDA_SETUP_CREDENTIALS=false
+else
+    ask_yn VERDA_SETUP_CREDENTIALS \
+        "(2/7) Set up Verda API credentials now? (recommended; needed for provider provisioning)" \
+        true
+fi
+if [[ "$VERDA_SETUP_CREDENTIALS" == true ]]; then
+    while true; do
+        setup_verda_credentials && break
+        ask_yn VERDA_RETRY "Try 'verda auth login' again?" true
+        if [[ "$VERDA_RETRY" != true ]]; then
+            warn "continuing without verified Verda API credentials;"
+            warn "provider provisioning will need them later (re-run 'verda auth login')."
+            break
+        fi
+    done
+fi
+
+ask_choice CREATE_KIND "(3/7) What kind of provider instances should be created?" "" \
     gpu "GPU accelerator provider (real workloads; also installs the NVIDIA toolkit)" \
     cpu "CPU provider (cheap all-purpose / testing)"
 
-ask_choice CREATE_PRICING "(3/6) How should provider VMs be billed?" "" \
+ask_choice CREATE_PRICING "(4/7) How should provider VMs be billed?" "" \
     on-demand "reliable; billed for as long as it exists ${C_HEAD}(recommended)${C_RESET}" \
     spot "cheapest; may be evicted by Verda at any time"
 
-ask_yn AUTO_CREATE "(4/6) Activate the provider instances automatically on demand when needed? (false = manual 'mcctl demand' only)" \
+ask_yn AUTO_CREATE "(5/7) Activate the provider instances automatically on demand when needed? (false = manual 'mcctl demand' only)" \
     true
 if [[ "$AUTO_CREATE" == true ]]; then
     note "demands that the created provider cannot serve are suppressed automatically"
@@ -329,7 +431,7 @@ else
     note "manual-only: provider VM's must be created manually with 'tools/mcctl.sh demand'"
 fi
 
-ask_yn MONITOR_ENABLED "(5/6) Run the idle teardown (VMs come down automatically after a certain duration of idleness)?" \
+ask_yn MONITOR_ENABLED "(6/7) Run the idle teardown (VMs come down automatically after a certain duration of idleness)?" \
     "${MONITOR_ENABLED:-true}"
 if [[ "$MONITOR_ENABLED" == true ]]; then
     ask_num MONITOR_IDLE_MINUTES "Idle minutes before acting" \
@@ -343,7 +445,7 @@ else
     IDLE_ACTION="${IDLE_ACTION:-delete-vm}"
 fi
 
-ask_num MAX_PROVIDERS "(6/6) How many provider VMs may exist at the same time" \
+ask_num MAX_PROVIDERS "(7/7) How many provider VMs may exist at the same time" \
     "${MAX_PROVIDERS:-1}" 1
 if (( MAX_PROVIDERS > 1 )); then
     warn "MAX_PROVIDERS=${MAX_PROVIDERS}: running several providers at once is not supported yet;"
