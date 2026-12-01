@@ -7,6 +7,10 @@ set -euo pipefail
 # kubeflow/mlflow workloads can offload to it. Replaces the manual steps in
 # docs/multi-cloud-setup.md; details in docs/easy-setup-info.md.
 #
+# The consumer (cPouta) side must already be installed with
+# tools/consumer-setup.sh: this script checks it and fails with instructions
+# instead of installing/upgrading local tools (jq, Verda CLI, liqoctl, Liqo).
+#
 # Usage:
 #   ./multicloud-setup.sh [verda-public-ip] [options]
 #
@@ -29,38 +33,65 @@ set -euo pipefail
 #   --hostname NAME   instance hostname (default: cluster-b; reused on re-runs)
 #   --spot            spot instance instead of on-demand (evictable)
 #
-# Every step is skipped when already done, so it is safe to re-run.
+# Every step is safe to re-run; the provider bootstrap re-checks the Liqo
+# version and exits immediately when it already matches.
 # Disconnect with tools/liqo-cleanup.sh --delete-vm (the VM bills until deleted).
+#
+# Shared defaults come from tools/multicloud.conf (written once by
+# tools/configure.sh); the Liqo version comes from tools/liqo-version.conf so
+# both ends always install the same release. Env vars override the config and
+# the CLI flags above override both.
 # ===========================
 
-# Adjust the following to change cluster IDs, versions, timeouts etc.
+# ===== shared config (tools/configure.sh) =====
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-CLUSTER_ID="cluster-b"                     # Liqo cluster-id of the provider VM
-CONSUMER_CLUSTER_ID="kind-mlops-platform"  # Liqo cluster-id of the consumer
-LIQO_VERSION="${LIQO_VERSION:-v1.2.0}"
-OUT="$HOME/cluster-b.yaml"                 # where the provider kubeconfig is stored
-REMOTE_SETUP="${SCRIPT_DIR}/cluster-setup-verda.sh"
-POD_CIDR=""                                # empty = auto-detect on the consumer
-SERVICE_CIDR=""                            # empty = auto-detect on the consumer
-GPU_COUNT=1
-BOOTSTRAP_TIMEOUT=1200                     # seconds to wait for the provider setup
-PEER_TIMEOUT=300                           # seconds to wait for the virtual node
+CONF="${MLOPS_MULTICLOUD_CONFIG:-${SCRIPT_DIR}/multicloud.conf}"
+LIQO_VERSION_FILE="${SCRIPT_DIR}/liqo-version.conf"
 
-# ===== what to provision (edit here, or override with the flags above) =====
-# Empty/false values resolve automatically (see resolve_provider_specs and
+# The Liqo release is centralized in tools/liqo-version.conf. An explicit
+# environment value wins for one run; a LIQO_VERSION left in an older config
+# file is ignored so both ends always follow the same source of truth.
+_liqo_version_override="${LIQO_VERSION:-}"
+if [[ -f "$CONF" ]]; then
+    # shellcheck source=/dev/null
+    . "$CONF"
+fi
+[[ -f "$LIQO_VERSION_FILE" ]] \
+    || { echo "ERROR: missing Liqo version file: ${LIQO_VERSION_FILE}" >&2; exit 1; }
+# shellcheck source=/dev/null
+. "$LIQO_VERSION_FILE"
+if [[ -n "$_liqo_version_override" ]]; then
+    LIQO_VERSION="$_liqo_version_override"
+fi
+unset _liqo_version_override
+[[ -n "${LIQO_VERSION:-}" ]] \
+    || { echo "ERROR: LIQO_VERSION is empty in ${LIQO_VERSION_FILE}" >&2; exit 1; }
+
+# Adjust the following to change cluster IDs, timeouts etc.
+CLUSTER_ID="${CLUSTER_ID:-${PROVIDER_CLUSTER_ID:-cluster-b}}"  # Liqo cluster-id of the provider VM
+CONSUMER_CLUSTER_ID="${CONSUMER_CLUSTER_ID:-kind-mlops-platform}"  # Liqo cluster-id of the consumer
+OUT="${PROVIDER_KUBECONFIG:-$HOME/cluster-b.yaml}"  # where the provider kubeconfig is stored
+REMOTE_SETUP="${SCRIPT_DIR}/cluster-setup-verda.sh"
+LOCAL_SETUP="${SCRIPT_DIR}/consumer-setup.sh"  # local (consumer) installation
+GPU_COUNT="${GPU_COUNT:-1}"
+BOOTSTRAP_TIMEOUT="${BOOTSTRAP_TIMEOUT:-1200}"  # seconds to wait for the provider setup
+PEER_TIMEOUT="${PEER_TIMEOUT:-300}"        # seconds to wait for the virtual node
+
+# ===== what to provision (see tools/multicloud.conf for all defaults) =====
+# Empty values resolve automatically (see resolve_provider_specs and
 # resolve_image); the instance is looked up by PROVIDER_HOSTNAME on re-runs.
-PROVIDER_HOSTNAME="cluster-b"   # --hostname: instance hostname (reused on re-runs)
-INSTANCE_TYPE=""                # --instance-type: empty = cheapest with CPU_COUNT/MEM_GB
-LOCATION_CODE=""                # --location: empty = first location with stock
-IMAGE_SLUG=""                   # --os: empty = Ubuntu 24.04 + newest CUDA
-OS_VOLUME_SIZE=50               # OS volume size in GiB
-SPOT=false                      # --spot: spot instance (evictable)
-CPU_COUNT=4                     # minimum vCPUs when INSTANCE_TYPE is empty
-MEM_GB=16                       # minimum RAM (GiB) when INSTANCE_TYPE is empty
-SSH_PUBLIC_KEY_FILE=""          # empty = first key in ~/.ssh to register on Verda
-VM_READY_WAIT=1200              # seconds until a created/started instance is running
-PROVIDER_SSH_WAIT=900           # seconds until SSH answers on a freshly provisioned VM
-VERDA_BIN=""                    # resolved by ensure_verda_cli
+PROVIDER_HOSTNAME="${PROVIDER_HOSTNAME:-cluster-b}"  # --hostname: instance name (reused on re-runs)
+INSTANCE_TYPE="${INSTANCE_TYPE:-}"   # --instance-type: empty = cheapest with CPU_COUNT/MEM_GB
+LOCATION_CODE="${LOCATION_CODE:-}"   # --location: empty = first location with stock
+IMAGE_SLUG="${IMAGE_SLUG:-}"         # --os: empty = Ubuntu 24.04 + newest CUDA
+OS_VOLUME_SIZE="${OS_VOLUME_SIZE:-50}"  # OS volume size in GiB
+SPOT=false                           # --spot: spot instance (evictable)
+CPU_COUNT="${CPU_COUNT:-4}"          # minimum vCPUs when INSTANCE_TYPE is empty
+MEM_GB="${MEM_GB:-16}"               # minimum RAM (GiB) when INSTANCE_TYPE is empty
+SSH_PUBLIC_KEY_FILE="${SSH_PUBLIC_KEY_FILE:-}"  # empty = first key in ~/.ssh to register on Verda
+VM_READY_WAIT="${VM_READY_WAIT:-1200}"  # seconds until a created/started instance is running
+PROVIDER_SSH_WAIT="${PROVIDER_SSH_WAIT:-900}"  # seconds until SSH answers on a fresh VM
+VERDA_BIN=""                         # resolved by require_verda_cli
 NEW_PROVIDER=0                  # 1 when this run created the instance
 PROVIDED_VM=""                  # Verda instance id in use
 SSH_OPTS=()
@@ -124,30 +155,24 @@ verda() {
     "$VERDA_BIN" --agent -o json --timeout 120s "$@"
 }
 
-# Install the Verda CLI into ~/.local/bin if it is not on the PATH.
-ensure_verda_cli() {
+# Resolve the Verda CLI installed by tools/consumer-setup.sh. This script does
+# not download or install consumer tools: the local installation is the single
+# place for that. A missing CLI here means the local install is incomplete (or
+# ~/.local/bin is not on PATH yet, which the resolver handles).
+require_verda_cli() {
     # PATH-only lookup: command -v would find the verda() shell function
     # defined in this script (recursion).
     if VERDA_BIN="$(type -aP verda 2>/dev/null | head -n1)" && [[ -n "$VERDA_BIN" ]]; then
         return 0
     fi
-    local bin_dir="${HOME}/.local/bin" installer
-    log "installing the Verda CLI to ${bin_dir} ..."
-    mkdir -p "$bin_dir"
-    installer="$(mktemp)"
-    curl --fail -sSL \
-        "https://raw.githubusercontent.com/verda-cloud/verda-cli/main/scripts/install.sh" \
-        -o "$installer" \
-        || { rm -f "$installer"; die "cannot download the Verda CLI installer (check network access)"; }
-    VERDA_INSTALL_DIR="$bin_dir" bash "$installer" \
-        || { rm -f "$installer"; die "Verda CLI installation failed (see the output above)"; }
-    rm -f "$installer"
-    [[ -x "$bin_dir/verda" ]] || die "Verda CLI was not installed to $bin_dir/verda"
-    case ":${PATH}:" in *":${bin_dir}:"*) ;; *) export PATH="${bin_dir}:${PATH}" ;; esac
-    # Make 'verda' available in future shells as well (idempotent).
-    grep -qxF 'export PATH="$HOME/.local/bin:$PATH"' "${HOME}/.bashrc" 2>/dev/null \
-        || echo 'export PATH="$HOME/.local/bin:$PATH"' >> "${HOME}/.bashrc"
-    VERDA_BIN="$bin_dir/verda"
+    if [[ -x "${HOME}/.local/bin/verda" ]]; then
+        VERDA_BIN="${HOME}/.local/bin/verda"
+        export PATH="${HOME}/.local/bin:${PATH}"
+        return 0
+    fi
+    die "the Verda CLI is not installed (needed to provision or control a provider VM):
+  run: ${LOCAL_SETUP}
+  (or enable CONSUMER_INSTALL=true in tools/multicloud.conf / tools/configure.sh)"
 }
 
 # Fail with actionable instructions if no Verda API credentials resolve.
@@ -361,7 +386,11 @@ resolve_image() {
 # Create (or reuse) the provider VM. Sets PROVIDED_VM / NEW_PROVIDER / VERDA_HOST.
 provision_provider() {
     step "provider VM (Verda)"
-    ensure_verda_cli
+    if [[ "${MAX_PROVIDERS:-1}" -gt 1 ]]; then
+        note "MAX_PROVIDERS=${MAX_PROVIDERS}: multiple concurrent providers are not supported yet -"
+        note "connecting exactly one provider VM (the limit is enforced by a later script)"
+    fi
+    require_verda_cli
     require_verda_credentials
 
     local key_id json status out
@@ -397,11 +426,19 @@ provision_provider() {
         # so no prompt runs and no confirmation is asked. ('verda vm create'
         # has no --yes flag - adding one makes the command fail.)
         local -a args=(vm create
-            --kind "$PROVIDER_KIND" --instance-type "$RUN_TYPE" --location "$RUN_LOCATION"
+            --instance-type "$RUN_TYPE" --location "$RUN_LOCATION"
             --os "$image" --os-volume-size "$OS_VOLUME_SIZE"
             --hostname "$PROVIDER_HOSTNAME" --ssh-key "$key_id")
         if $SPOT; then args+=(--is-spot); fi
-        if out="$(verda "${args[@]}")"; then
+        # '--kind' is intentionally NOT passed: it never reaches the API (the
+        # create request has no kind field - the class is implied by the
+        # instance type), and the CLI's own validateKind rejects the valid
+        # combination kind=cpu + the new 'CPU-TURIN.*' type naming (it demands
+        # the legacy 'CPU.*' prefix). Omitting it skips that broken check.
+        # The plain (non-agent) CLI is used for this one call because agent
+        # mode hard-requires --kind; --wait=false keeps the old behavior of
+        # returning right after issuance (the setup waits for the VM itself).
+        if out="$("$VERDA_BIN" -o json --timeout 120s --wait=false "${args[@]}")"; then
             PROVIDED_VM="$(jq -r '.id // empty' <<<"$out" || true)"
         fi
         # The instance may exist even if the CLI call or the JSON parsing
@@ -429,19 +466,92 @@ provision_provider() {
     fi
 }
 
-# ===== consumer helpers =====
+# ===== local (consumer) installation checks =====
+# Installing liqoctl/Liqo on the consumer is tools/consumer-setup.sh's job.
+# The checks stay here so this script fails before creating a billable VM
+# when the local installation is missing or a stale liqoctl client would
+# break against the deployed Liqo server with a confusing error.
 
-# Consumer pod CIDR (first node), e.g. 10.244.0.0/24 on kind.
-detect_pod_cidr() {
-    kubectl get nodes -o jsonpath='{.items[*].spec.podCIDR}' 2>/dev/null \
-        | tr ' ' '\n' | awk 'NF { print; exit }' || true
+normalize_version() {
+    local v=${1:-}
+    v="${v#v}"
+    v="${v#V}"
+    printf '%s' "$v"
 }
 
-# Consumer service CIDR, e.g. 10.96.0.0/16 on kind.
-detect_service_cidr() {
-    kubectl cluster-info dump 2>/dev/null \
-        | grep -m1 -E 'service-cluster-ip-range|serviceSubnet' \
-        | grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}' | head -1 || true
+liqoctl_client_version() {
+    command -v liqoctl >/dev/null 2>&1 || return 1
+    # --client never contacts a cluster; this is the binary's own version.
+    liqoctl version --client 2>/dev/null \
+        | awk '/Client version[[:space:]]*:/{print $3; exit}'
+}
+
+liqoctl_server_version() { # [kubeconfig] - Liqo server in that cluster, not the provider by default
+    command -v liqoctl >/dev/null 2>&1 || return 1
+    local kubeconfig="${1:-}" v
+    local -a args=(version)
+    [[ -n "$kubeconfig" ]] && args+=(--kubeconfig "$kubeconfig")
+    v="$(liqoctl "${args[@]}" 2>/dev/null \
+        | awk '/Server version[[:space:]]*:/{print $3; exit}')" || return 1
+    case "$v" in
+        ""|Unknown|unknown) return 0 ;;
+    esac
+    printf '%s' "$v"
+}
+
+version_is() { # version expected
+    [[ "$(normalize_version "${1:-}")" == "$(normalize_version "${2:-}")" ]]
+}
+
+require_local_installation() {
+    local problems=() client server
+
+    # Prefer the local installation's own check so the version rule lives in
+    # one place. The inline checks below are the fallback for older checkouts
+    # where consumer-setup.sh is not present yet.
+    if [[ -f "$LOCAL_SETUP" ]]; then
+        # The script prints the exact missing/mismatched pieces and the repair
+        # command on failure; do not hide that behind a second error line.
+        MLOPS_MULTICLOUD_CONFIG="$CONF" bash "$LOCAL_SETUP" --check || exit 1
+        return 0
+    fi
+
+    command -v liqoctl >/dev/null 2>&1 \
+        || problems+=("liqoctl is not installed")
+    command -v jq >/dev/null 2>&1 \
+        || problems+=("jq is not installed")
+    if ! type -aP verda >/dev/null 2>&1 && [[ ! -x "${HOME}/.local/bin/verda" ]]; then
+        problems+=("the Verda CLI is not installed")
+    fi
+    if ! kubectl -n liqo get deploy liqo-controller-manager >/dev/null 2>&1; then
+        problems+=("Liqo is not installed on the consumer cluster")
+    fi
+
+    if command -v liqoctl >/dev/null 2>&1; then
+        client="$(liqoctl_client_version || true)"
+        if [[ -z "$client" ]]; then
+            problems+=("cannot determine the liqoctl client version")
+        elif ! version_is "$client" "$LIQO_VERSION"; then
+            problems+=("liqoctl client version ${client} does not match the required ${LIQO_VERSION}")
+        fi
+
+        if [[ -n "$client" ]] && version_is "$client" "$LIQO_VERSION"; then
+            server="$(liqoctl_server_version || true)"
+            if [[ -z "$server" ]]; then
+                problems+=("cannot determine the Liqo server version on the consumer")
+            elif ! version_is "$server" "$LIQO_VERSION"; then
+                problems+=("Liqo server on the consumer is ${server}, expected ${LIQO_VERSION} (client and server must match)")
+            fi
+        fi
+    fi
+
+    if (( ${#problems[@]} > 0 )); then
+        echo "ERROR: the local installation (consumer, cPouta) is missing or out of date:" >&2
+        printf '  - %s\n' "${problems[@]}" >&2
+        printf '  run: %s\n' "$LOCAL_SETUP" >&2
+        printf '  or enable CONSUMER_INSTALL=true in tools/multicloud.conf / tools/configure.sh\n' >&2
+        exit 1
+    fi
 }
 
 # Wait until the provider bootstrap writes its exit code; report success or die.
@@ -514,6 +624,16 @@ clear_stale_provider_state() {
 }
 
 # ===== arguments =====
+# CREATE_KIND / CREATE_PRICING from tools/multicloud.conf map onto the per-run
+# switches; the CLI flags below still override them.
+case "${CREATE_KIND:-}" in
+    gpu) GPU=true ;;   # instance kind gpu = --gpu behavior
+    cpu) GPU=false ;;
+esac
+case "${CREATE_PRICING:-}" in
+    spot) SPOT=true ;;           # pricing spot = --spot behavior
+    on-demand) SPOT=false ;;
+esac
 PROVISION_OPTS=false
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -541,7 +661,7 @@ fi
 
 # ===== (1) preflight (consumer; before anything that creates billing) =====
 step "checking prerequisites (consumer)"
-for cmd in kubectl ssh curl; do
+for cmd in kubectl ssh scp; do
     command -v "$cmd" >/dev/null 2>&1 || die "'$cmd' not found on this machine"
 done
 kubectl get nodes >/dev/null 2>&1 \
@@ -552,26 +672,14 @@ if [[ -z "$VERDA_HOST" ]]; then
 fi
 if $PROVISION; then
     command -v jq >/dev/null 2>&1 \
-        || die "'jq' is required for provisioning mode (install with: sudo apt install jq)"
+        || die "'jq' is required for provisioning mode (run: ${LOCAL_SETUP})"
 fi
 
-# Install liqoctl when missing, or replace it when its version does not match
-# LIQO_VERSION (liqoctl install deploys the chart matching the binary's own
-# version, so a stale binary yields a stale Liqo install).
-if ! command -v liqoctl >/dev/null 2>&1 \
-    || [[ "$(liqoctl version 2>/dev/null | awk '/Client version/{print $3}')" != "${LIQO_VERSION}" ]]; then
-    step "installing liqoctl ${LIQO_VERSION} (consumer)"
-    tmp_dir=$(mktemp -d)
-    curl --fail -LS \
-        "https://github.com/liqotech/liqo/releases/download/${LIQO_VERSION}/liqoctl-linux-amd64.tar.gz" \
-        | tar -xz -C "$tmp_dir"
-    if [[ $EUID -eq 0 ]]; then
-        install -o root -g root -m 0755 "$tmp_dir/liqoctl" /usr/local/bin/liqoctl
-    else
-        sudo install -o root -g root -m 0755 "$tmp_dir/liqoctl" /usr/local/bin/liqoctl
-    fi
-    rm -rf "$tmp_dir"
-fi
+# The local consumer install (jq, Verda CLI, liqoctl, Liqo) is not done here:
+# it belongs to tools/consumer-setup.sh. Check it before provisioning so a
+# missing/outdated local install cannot leave a billable provider VM behind.
+step "checking the local installation (consumer)"
+require_local_installation
 
 # ===== (2) provider VM =====
 if $PROVISION; then
@@ -603,14 +711,17 @@ fi
 # ===== (4) provider environment (k3s + Liqo) =====
 step "setting up the provider VM"
 if run_remote "test -f ${MARKER}" 2>/dev/null; then
-    note "provider bootstrap already done (${MARKER})"
-else
-    [[ -f "$REMOTE_SETUP" ]] || die "cluster-setup-verda.sh not found at $REMOTE_SETUP"
-    scp "${SSH_OPTS[@]}" "$REMOTE_SETUP" "root@${VERDA_HOST}:${REMOTE_SCRIPT}" >/dev/null
-    run_remote "rm -f ${REMOTE_EXIT}" || true
-    run_remote "nohup bash -c 'ENABLE_NVIDIA_TOOLKIT=${GPU} LIQO_VERSION=${LIQO_VERSION} bash ${REMOTE_SCRIPT}; echo \$? > ${REMOTE_EXIT}' > ${REMOTE_LOG} 2>&1 < /dev/null & echo launched" >/dev/null
-    wait_for_provider_bootstrap
+    note "provider bootstrap marker present; re-running the version check/repair"
 fi
+# Always (re)run the remote bootstrap. It exits immediately when the provider
+# client/server already match LIQO_VERSION, and otherwise repairs/upgrades the
+# provider. This is what makes a change in tools/liqo-version.conf take effect
+# on the provider as well, instead of trusting a stale marker.
+[[ -f "$REMOTE_SETUP" ]] || die "cluster-setup-verda.sh not found at $REMOTE_SETUP"
+scp "${SSH_OPTS[@]}" "$REMOTE_SETUP" "root@${VERDA_HOST}:${REMOTE_SCRIPT}" >/dev/null
+run_remote "rm -f ${REMOTE_EXIT}" || true
+run_remote "nohup bash -c 'ENABLE_NVIDIA_TOOLKIT=${GPU} LIQO_VERSION=${LIQO_VERSION} bash ${REMOTE_SCRIPT}; echo \$? > ${REMOTE_EXIT}' > ${REMOTE_LOG} 2>&1 < /dev/null & echo launched" >/dev/null
+wait_for_provider_bootstrap
 
 # ===== (5) provider kubeconfig =====
 step "fetching the provider kubeconfig"
@@ -621,40 +732,59 @@ kubectl --kubeconfig "$OUT" get nodes >/dev/null 2>&1 \
     || die "cannot reach the provider API with $OUT"
 note "saved to $OUT"
 
-# ===== (6) Liqo on the consumer =====
-step "installing Liqo (consumer)"
-# Check for the actual Liqo deployment, not just the namespace: 'liqoctl
-# uninstall' removes the components but leaves an empty 'liqo' namespace
-# behind, which would be mistaken for a working install and make 'liqoctl
-# peer' fail later (the cluster-id configmap is missing).
-if kubectl -n liqo get deploy liqo-controller-manager >/dev/null 2>&1; then
-    note "Liqo already installed"
-else
-    if kubectl get ns liqo >/dev/null 2>&1; then
-        note "removing leftover 'liqo' namespace from a previous uninstall"
-        kubectl delete ns liqo --ignore-not-found --wait=true --timeout=180s >/dev/null \
-            || die "could not remove the leftover 'liqo' namespace (inspect with: kubectl get all -n liqo; if it is stuck Terminating, remove its finalizers)"
-    fi
-    # Helm installs chart CRDs only when missing and never upgrades existing
-    # ones, so CRDs kept behind by 'liqoctl uninstall' would reject resources
-    # that use fields added in newer Liqo versions (e.g. the v1.2.0 firewall
-    # action 'tcpmssclamp'). A fresh install starts from a clean slate.
-    stale_crds=$(kubectl get crds -o name 2>/dev/null | grep -c '\.liqo\.io$' || true)
-    if [[ "$stale_crds" -gt 0 ]]; then
-        note "removing ${stale_crds} stale Liqo CRDs left by a previous install"
-        kubectl get crds -o name | grep '\.liqo\.io$' | xargs -r kubectl delete >/dev/null
-    fi
-    [[ -n "$POD_CIDR" ]]     || POD_CIDR=$(detect_pod_cidr)
-    [[ -n "$SERVICE_CIDR" ]] || SERVICE_CIDR=$(detect_service_cidr)
-    [[ -n "$POD_CIDR" ]]     || die "could not detect the consumer pod CIDR (set POD_CIDR in this script)"
-    [[ -n "$SERVICE_CIDR" ]] || die "could not detect the consumer service CIDR (set SERVICE_CIDR in this script)"
-    note "pod CIDR:     $POD_CIDR"
-    note "service CIDR: $SERVICE_CIDR"
-    liqoctl install --cluster-id "$CONSUMER_CLUSTER_ID" \
-        --pod-cidr "$POD_CIDR" --service-cidr "$SERVICE_CIDR"
-fi
+# ===== (6) Liqo version on both ends =====
+step "verifying the Liqo version on the provider"
+# liqoctl version without --client reads the Liqo server from the given
+# kubeconfig. Here that is explicitly the provider, not the consumer that
+# plain 'liqoctl version' would report from the current context.
+provider_server="$(liqoctl_server_version "$OUT" || true)"
+version_is "$provider_server" "$LIQO_VERSION" \
+    || die "provider Liqo server is '${provider_server:-unknown}', expected ${LIQO_VERSION}
+  the consumer client/server and the provider server must use the same release
+  (change tools/liqo-version.conf to move both ends together)"
+note "provider Liqo server ${provider_server} matches ${LIQO_VERSION}"
 
-# ===== (7) peering =====
+# ===== (7) Liqo on the consumer =====
+step "verifying Liqo on the consumer"
+# Installing/upgrading Liqo is the local installation's job
+# (tools/consumer-setup.sh). Verify it here as well: peering must never run
+# against a missing or version-mismatched Liqo installation.
+require_local_installation
+note "consumer Liqo server ${LIQO_VERSION} and liqoctl client match ${LIQO_VERSION}"
+
+# Fail fast when Liqo peered against a DIFFERENT provider endpoint than the
+# kubeconfig we just fetched. This happens after a provider VM is recreated:
+# Liqo keeps the previous endpoint in its own state, writes it into the
+# ForeignCluster/tenant kubeconfig, and then waits forever for a
+# ResourceSlice authentication that can never arrive (the old IP is dead).
+verify_peered_endpoint() {
+    local expected actual i
+    expected="$(kubectl config view --kubeconfig "$OUT" --minify \
+        -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null || true)"
+    if [[ -z "$expected" ]]; then
+        note "could not read the provider API server from ${OUT}, skipping the endpoint check"
+        return 0
+    fi
+    actual=""
+    for i in $(seq 1 15); do   # the status is filled asynchronously (~30s max)
+        actual="$(kubectl get foreignclusters.core.liqo.io "$CLUSTER_ID" \
+            -o jsonpath='{.status.apiServerUrl}' 2>/dev/null || true)"
+        [[ -n "$actual" ]] && break
+        sleep 2
+    done
+    if [[ -z "$actual" ]]; then
+        note "Liqo has not reported the peering endpoint yet (continuing)"
+        return 0
+    fi
+    if [[ "${actual%/}" != "${expected%/}" ]]; then
+        die "peering points at ${actual} but the provider API is ${expected}
+  Liqo reused a stale endpoint for '${CLUSTER_ID}' (usual after the provider VM was recreated).
+  Clean the peering and retry:  tools/liqo-cleanup.sh  &&  tools/multicloud-setup.sh"
+    fi
+    note "peering endpoint verified: ${actual}"
+}
+
+# ===== (8) peering =====
 clear_stale_provider_state
 step "peering the clusters"
 if kubectl get node "$CLUSTER_ID" >/dev/null 2>&1; then
@@ -663,15 +793,51 @@ else
     # A recreated provider VM leaves a stale nonce secret behind, which makes
     # peering fail at the authentication step. Always drop it before peering.
     kubectl delete secret liqo-signed-nonce -n "$TENANT_NS" --ignore-not-found >/dev/null 2>&1 || true
-    liqoctl peer --remote-kubeconfig "$OUT"
+    # With --gpu, negotiate the GPU into the peering quota up front. The
+    # quota is enforced twice (scheduler + the provider's ShadowPod webhook)
+    # and the webhook rejects reflected pods asking for a resource the quota
+    # does not list ("... quota limit not found for this peering"). Keys not
+    # listed here still get the provider's default quota values.
+    # 'liqoctl peer' waits for the ResourceSlice authentication indefinitely and
+    # never fails by itself - a stale endpoint (see below) or a provider that
+    # never answers leaves the manager in ACTIVATING forever. Bound it.
+    if $GPU; then
+        timeout "$PEER_TIMEOUT" liqoctl peer --remote-kubeconfig "$OUT" \
+            --resource="nvidia.com/gpu=${GPU_COUNT}" \
+            || die "peering did not complete within ${PEER_TIMEOUT}s (see the output above)
+  a stale peering endpoint is the usual cause: tools/liqo-cleanup.sh, then re-run"
+    else
+        timeout "$PEER_TIMEOUT" liqoctl peer --remote-kubeconfig "$OUT" \
+            || die "peering did not complete within ${PEER_TIMEOUT}s (see the output above)
+  a stale peering endpoint is the usual cause: tools/liqo-cleanup.sh, then re-run"
+    fi
+    verify_peered_endpoint
     wait_for_virtual_node
 fi
 
-# ===== (8) namespace offloading =====
+# ===== (9) namespace offloading =====
 step "offloading namespaces"
-offload_namespace kubeflow --namespace-mapping-strategy EnforceSameName
-offload_namespace mlflow --namespace-mapping-strategy EnforceSameName \
-    --pod-offloading-strategy Local
+OFFLOAD_NAMESPACES="${OFFLOAD_NAMESPACES:-kubeflow mlflow}"
+# Namespaces in OFFLOAD_LOCAL_POD_NAMESPACES keep their pods on the consumer
+# (Local) while Liqo's service reflection mirrors their Services to the
+# provider: pods offloaded to the provider reach MLflow/MinIO over DNS names
+# like mlflow.mlflow.svc.cluster.local, which only resolve when the service is
+# mirrored. Namespaces NOT in the list get the default pod strategy, which
+# also schedules future pods remotely (the kubeflow namespace).
+local_pod_namespaces="${OFFLOAD_LOCAL_POD_NAMESPACES:-mlflow}"
+for ns in $OFFLOAD_NAMESPACES; do
+    if [[ " $local_pod_namespaces " == *" $ns "* ]]; then
+        offload_namespace "$ns" --namespace-mapping-strategy EnforceSameName \
+            --pod-offloading-strategy Local
+    else
+        offload_namespace "$ns" --namespace-mapping-strategy EnforceSameName
+    fi
+done
+# istio-system (the KServe inference ingress gateway) has its own switch:
+case "${OFFLOAD_ISTIO:-auto}" in
+    always) WITH_INFERENCE=true ;;
+    never)  WITH_INFERENCE=false ;;
+esac
 if [[ -z "$WITH_INFERENCE" ]]; then
     # Auto: the demo pipeline's inference step calls the Istio ingress gateway,
     # which pods on the provider can only resolve when istio-system is mirrored
@@ -688,30 +854,49 @@ if $WITH_INFERENCE; then
         --pod-offloading-strategy Local
 fi
 
-# ===== (9) GPU extras =====
+# ===== (10) GPU extras =====
 if $GPU; then
     step "advertising the provider GPU through Liqo"
-    # Liqo does not automatically advertise GPUs on the virtual node. Since
-    # Liqo v1.x the advertised resources live in the VirtualNode's
-    # resourceQuota: the v0.x-era ResourceSlice patch no longer applies (the
-    # ResourceSlice is now only the authentication handshake) and the bare
-    # 'resourceslice' name even resolves to the unrelated Kubernetes DRA
-    # ResourceSlice instead of Liqo's. Patch the quota and label the node so
-    # GPU pods can schedule onto it.
+    # Liqo does not automatically advertise GPUs; the peering quota must list
+    # nvidia.com/gpu. That quota is negotiated in the ResourceSlice
+    # (spec.resources -> status.resources) and mirrored into the VirtualNode's
+    # resourceQuota and the provider-side Quota that the ShadowPod webhook
+    # enforces. Patch the ResourceSlice (the source of truth): patching only
+    # the VirtualNode is reverted by its controller and still leaves the
+    # webhook rejecting GPU pods. The peering above already requests the GPU
+    # via 'liqoctl peer --resource'; this patch covers re-runs on an
+    # already-peered cluster. (Bare 'resourceslice' resolves to the unrelated
+    # Kubernetes DRA ResourceSlice, hence the full group name.)
     for _ in $(seq 1 24); do
-        kubectl get virtualnode "$CLUSTER_ID" -n "$TENANT_NS" >/dev/null 2>&1 && break
+        kubectl get resourceslices.authentication.liqo.io "$CLUSTER_ID" -n "$TENANT_NS" >/dev/null 2>&1 && break
         sleep 5
     done
-    kubectl get virtualnode "$CLUSTER_ID" -n "$TENANT_NS" >/dev/null 2>&1 \
-        || die "VirtualNode $CLUSTER_ID not found in $TENANT_NS"
-    kubectl patch virtualnode "$CLUSTER_ID" -n "$TENANT_NS" --type=merge \
-        -p "{\"spec\":{\"resourceQuota\":{\"hard\":{\"nvidia.com/gpu\":\"${GPU_COUNT}\"}}}}"
+    kubectl get resourceslices.authentication.liqo.io "$CLUSTER_ID" -n "$TENANT_NS" >/dev/null 2>&1 \
+        || die "ResourceSlice $CLUSTER_ID not found in $TENANT_NS"
+    kubectl patch resourceslices.authentication.liqo.io "$CLUSTER_ID" -n "$TENANT_NS" --type=merge \
+        -p "{\"spec\":{\"resources\":{\"nvidia.com/gpu\":\"${GPU_COUNT}\"}}}"
     kubectl label node "$CLUSTER_ID" nvidia.com/gpu=true --overwrite
+    # GPU pods run with runtimeClassName: nvidia so the provider's containerd
+    # injects the driver libraries (without it torch cannot see the GPU -
+    # verified on k3s). Pods are admitted on the consumer before Liqo
+    # reflects them, and the consumer rejects pods naming a RuntimeClass it
+    # does not have - so create a stub here as well. The stub is never
+    # executed on the consumer; the pod only runs on the provider node.
+    kubectl apply -f - >/dev/null <<EOF
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: nvidia
+handler: nvidia
+EOF
     # The virtual-kubelet propagates the quota to the node's allocatable with
     # a short delay; wait for it so the setup ends in a verified state.
     for _ in $(seq 1 12); do
-        kubectl get node "$CLUSTER_ID" -o jsonpath='{.status.allocatable}' \
-            | grep -q 'nvidia.com/gpu' && advertised=true && break
+        if kubectl get node "$CLUSTER_ID" -o jsonpath='{.status.allocatable}' \
+            | grep -q 'nvidia.com/gpu'; then
+            advertised=true
+            break
+        fi
         sleep 5
     done
     if ${advertised:-false}; then
@@ -728,6 +913,7 @@ kubectl get nodes -o wide
 echo
 note "run the demo pipeline as usual; pods in kubeflow can now schedule onto ${CLUSTER_ID}"
 note "verify peering with: liqoctl info"
+note "local consumer install: ${LOCAL_SETUP} (--check verifies, re-run repairs)"
 note "disconnect with:     ${SCRIPT_DIR}/liqo-cleanup.sh"
 if [[ "$NEW_PROVIDER" == 1 ]]; then
     note "the provider VM ${PROVIDED_VM} was provisioned on Verda; when done: ${SCRIPT_DIR}/liqo-cleanup.sh --delete-vm"

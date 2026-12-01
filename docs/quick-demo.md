@@ -25,12 +25,16 @@ peered.
 
 ## What you need (consumer VM, cPouta)
 
-- `kubectl`, `curl`, `jq`
+- `kubectl`, `curl`, `jq` (`jq` is installed by
+  [tools/consumer-setup.sh](../tools/consumer-setup.sh) as part of the local
+  consumer installation)
 - Python 3 with `kfp 1.8.22` (the script reuses the interpreter when it
   already has it, otherwise it creates a cached venv in
   `<repo>/.venv-quick-demo`); the version is pinned on purpose: kfp 1.8.23+
   removed the `kfp.v2` subpackage that the component code (and the rest of
-  `workPouta`) imports, so a looser `~=` pin would break on fresh installs
+  `workPouta`) imports, so a looser `~=` pin would break on fresh installs.
+  This environment is demo-specific and is intentionally created lazily here,
+  not by `consumer-setup.sh`.
 - A consumer cluster with Kubeflow and, for the submission, an active
   port-forward:
 
@@ -38,8 +42,9 @@ peered.
   kubectl port-forward svc/ml-pipeline-ui -n kubeflow 8080:80
   ```
 
-- Peered cluster (set up once with [tools/multicloud-setup.sh](../tools/multicloud-setup.sh)):
-  the Liqo virtual node (`cluster-b` by default) must show up in
+- Peered cluster (set up once with [tools/consumer-setup.sh](../tools/consumer-setup.sh) and
+  [tools/multicloud-setup.sh](../tools/multicloud-setup.sh)): the Liqo
+  virtual node (`cluster-b` by default) must show up in
   `kubectl get nodes`, and the `kubeflow` namespace must be offloaded - the
   setup script does both.
 
@@ -50,6 +55,7 @@ From the consumer VM:
 ```sh
 ./tools/run-quick-demo.sh                # fast variant, no MLflow
 ./tools/run-quick-demo.sh --with-mlflow  # train step also logs to MLflow/MinIO
+./tools/run-quick-demo.sh --gpu          # train step trains on the provider GPU
 ./tools/run-quick-demo.sh --help         # all options (data URL, run name, ...)
 ```
 
@@ -110,11 +116,61 @@ chosen on purpose, so the disclaimer would only bury the useful output.
   params/metrics/model to the tracking server via MinIO, like the full demo
   pipeline - use it to test MLflow connectivity from both clusters as well.
 
+## GPU variant: training on the provider GPU
+
+`--gpu` runs the train step on the provider's GPU instead of the CPU:
+
+```sh
+./tools/run-quick-demo.sh --gpu
+```
+
+It needs a provider set up with `multicloud-setup.sh --gpu`, and cannot be
+combined with `--with-mlflow`. With the shared configuration
+([tools/configure.sh](../tools/configure.sh)) the same selection is
+`CREATE_KIND=gpu` in `tools/multicloud.conf`, which the setup script maps onto
+`--gpu` (an exported environment variable or a CLI flag still wins over the
+file).
+
+What changes:
+
+- The train step uses PyTorch/CUDA instead of scikit-learn. Same model, same
+data, same metrics, so the results are comparable.
+- The pod asks for one GPU (`nvidia.com/gpu: 1`). The consumer has no GPU, so
+this request also places the pod on the provider's virtual node.
+- The pod runs with `runtimeClassName: nvidia`, so the provider injects the
+NVIDIA driver.
+
+Expected: the `train-gpu` log shows `Training on GPU: <device name>` and the
+loss going down. The placement report shows `train-gpu` as `OFFLOADED`.
+
+The default image `pytorch/pytorch:2.7.1-cuda12.8-cudnn9-runtime` has kernels
+for `sm_75, sm_80, sm_86, sm_90, sm_100, sm_120`. CUDA runs an `sm_X.y` kernel
+on `sm_X.z` for `z >= y`, so that one image covers every GPU Verda offers:
+RTX A6000 (sm_86), RTX 6000 Ada and L40S (sm_89 via sm_86), A100 (sm_80),
+H100/H200 (sm_90), B200/B300/GB300 (sm_100/sm_103), RTX PRO 6000 (sm_120).
+
+The one exception is Volta **V100** (sm_70): current CUDA 12.8 builds have no
+such kernels. The step then stops immediately with a message naming the GPU
+and the image's arch list; for a V100 provider use an older CUDA image by
+changing `base_image` in
+[pipelines/quick_demo/components.py](../pipelines/quick_demo/components.py).
+
+Troubleshooting:
+
+- Pod stays `Pending` with `FailedReflection ... quota limit not found`: the
+  peering quota has no GPU. Re-run `multicloud-setup.sh --gpu`.
+- Pod stays `Pending` with `quota usage exceeded - free 0`: finished pods from
+  an earlier run still hold the GPU. `run-quick-demo.sh --gpu` deletes them
+  automatically; by hand: `kubectl delete pod -n kubeflow <name>`.
+- `CUDA error: no kernel image is available` (or the component's own message
+  listing the image's archs): the image has no compatible kernels for that
+  GPU - see the arch table above (Volta V100 needs an older CUDA image).
+
 ## Files
 
 - [`pipelines/quick_demo/components.py`](../pipelines/quick_demo/components.py)
   (pull_data / preprocess mirror `workPouta`'s components; train_light /
-  train_light_mlflow are the two train variants)
+  train_light_mlflow / train_gpu are the three train variants)
 - [`pipelines/quick_demo/pipeline.py`](../pipelines/quick_demo/pipeline.py)
   (the 3-step pipeline)
 - [`pipelines/quick_demo/args.py`](../pipelines/quick_demo/args.py)
