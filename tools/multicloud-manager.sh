@@ -52,6 +52,7 @@ fi
 if [[ ! -r "$CONF" ]]; then
     _raw_fail "config file not readable: $CONF (check its permissions)"
 fi
+# shellcheck source=/dev/null
 if ! . "$CONF" 2>/dev/null; then
     printf 'ERROR: could not source the config file: %s\n' "$CONF" >&2
     printf 'details (syntax check):\n' >&2
@@ -284,20 +285,29 @@ virtual_node_ready() {
         -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')" == "True" ]]
 }
 
+# rc 0 when this pod cannot tolerate virtual nodes, i.e. it was admitted
+# before a provider existed (Liqo injects the toleration at admission time).
+# Such a pod can never be scheduled on the provider it triggered - it needs to
+# be recreated, or the offload admission policy (tools/consumer-setup.sh) has
+# to be installed so future pods get the toleration up front.
+pod_missing_virtual_node_toleration() {  # ns/name
+    local ref=$1
+    kubectl get pod -n "${ref%%/*}" "${ref##*/}" -o json 2>/dev/null \
+        | jq -e '[.spec.tolerations[]? |
+                  select(.key == "virtual-node.liqo.io/not-allowed")] | length == 0' \
+            >/dev/null 2>&1
+}
+
 # Running/Pending workload pods scheduled on the provider's virtual node.
 # Match spec.nodeName exactly. Do NOT grep the '-o wide' output for the
 # cluster ID: Liqo's own objects carry it in their namespace/name (e.g.
 # liqo-tenant-cluster-b), so an idle but peered provider looked BUSY.
 provider_active_pods() {
-    local json
-    json="$(kubectl get pods --all-namespaces -o json 2>/dev/null)" || return 0
-    [[ -n "$json" ]] || return 0
-    jq -r --arg node "$PROVIDER_CLUSTER_ID" '
-        .items[]?
-        | select((.spec.nodeName // "") == $node)
-        | select(.status.phase == "Running" or .status.phase == "Pending")
-        | "\(.metadata.namespace)/\(.metadata.name)"
-    ' <<<"$json" 2>/dev/null || true
+    kubectl get pods --all-namespaces --no-headers \
+        -o custom-columns='NS:.metadata.namespace,NAME:.metadata.name,PHASE:.status.phase,NODE:.spec.nodeName' \
+        2>/dev/null \
+        | awk -v node="$PROVIDER_CLUSTER_ID" \
+              '$4 == node && ($3 == "Running" || $3 == "Pending") {print $2}' || true
 }
 
 # Demand source: pods in the offloaded namespaces that are Pending AND
@@ -318,7 +328,6 @@ unschedulable_pods() {
 # Fill DEMAND_IDS (ns/name) + DEMAND_UIDS.
 DEMAND_IDS=(); DEMAND_UIDS=()
 gather_demand() {
-    local -a pairs=()
     local pair
     DEMAND_IDS=(); DEMAND_UIDS=()
     while IFS= read -r pair; do
@@ -548,19 +557,26 @@ reconcile() {
         return 0
     fi
 
-    local found prev_id
+    local found prev_id api_rc=0
     prev_id="$(stget '.vm.id // empty')"
-    found="$(find_managed_instance 2>/dev/null)" || found=""
+    found="$(find_managed_instance 2>/dev/null)" || api_rc=$?
     if [[ -n "$found" ]]; then
         local id status
         id="${found%%$'\t'*}"
         status="${found##*$'\t'}"
         st --arg h "$PROVIDER_HOSTNAME" --arg id "$id" --arg st "$status" '.vm = (((.vm // {}) + {hostname:$h, id:$id}) + {status:$st})'
         set_state "DORMANT" "VM exists on Verda (id $id, status $status) but is not peered"
-    elif [[ -f "$PROVIDER_KUBECONFIG" ]]; then
+    elif (( api_rc != 0 )) && [[ -f "$PROVIDER_KUBECONFIG" ]]; then
+        # Verda could not be queried, so the kubeconfig is the only evidence
+        # that a VM might exist. Treat it as DORMANT (do not create another).
         st --arg h "$PROVIDER_HOSTNAME" '.vm = ((.vm // {}) + {hostname:$h})'
         set_state "DORMANT" "VM assumed (kubeconfig present); Verda API unavailable"
     else
+        # Either Verda answered with no managed instance or there is no
+        # evidence at all. An existing kubeconfig alone is NOT proof of a VM
+        # when the API answered: it is left over from a deleted/recreated
+        # instance, and claiming DORMANT would warn about billing for a VM
+        # that does not exist.
         if [[ -n "$prev_id" ]]; then
             local dstamp; dstamp="$(stget '.deactivation_started // 0')"
             # Only mention external deletion when OUR teardown has not just finished.
@@ -573,7 +589,11 @@ short cooldown ${TEARDOWN_COOLDOWN_SEC}s"
                 '.cooldown_until = ($t + $c)'
         fi
         st '.vm = null'
-        set_state "EMPTY"
+        if (( api_rc == 0 )) && [[ -f "$PROVIDER_KUBECONFIG" ]]; then
+            set_state "EMPTY" "no managed VM on Verda (stale kubeconfig ${PROVIDER_KUBECONFIG##*/} ignored; delete it or re-run tools/multicloud-setup.sh)"
+        else
+            set_state "EMPTY"
+        fi
     fi
     return 0
 }
@@ -710,8 +730,13 @@ tick() {
                 if ledger_suppressed "${DEMAND_IDS[$i]}"; then continue; fi
                 activated_for="$(ledger_entry_activated "${DEMAND_IDS[$i]}")"
                 if [[ -z "$activated_for" ]]; then continue; fi
-                ledger_mark_suppressed "${DEMAND_IDS[$i]}" \
-                    "still unschedulable ${STABILIZE_SEC}s after activation of $activated_for - the configured provider type cannot serve it ('mcctl demand clear' to reset)"
+                local reason
+                if pod_missing_virtual_node_toleration "${DEMAND_IDS[$i]}"; then
+                    reason="created before the provider existed (no virtual-node toleration) - it can never schedule onto ${activated_for}; recreate the workload, or install the offload admission policy: tools/consumer-setup.sh"
+                else
+                    reason="still unschedulable ${STABILIZE_SEC}s after activation of $activated_for - the configured provider type cannot serve it ('mcctl demand clear' to reset)"
+                fi
+                ledger_mark_suppressed "${DEMAND_IDS[$i]}" "$reason"
                 log "demand suppressed: ${DEMAND_IDS[$i]} (unserved by $activated_for)"
                 sup=$((sup + 1))
             done

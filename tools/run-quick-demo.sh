@@ -23,6 +23,10 @@ set -euo pipefail
 #
 # Options:
 #   --with-mlflow       train step also logs to MLflow (tracking + MinIO)
+#   --gpu               GPU variant: the train step trains on the provider
+#                       GPU (requests one nvidia.com/gpu; needs a provider
+#                       provisioned with multicloud-setup.sh --gpu).
+#                       Mutually exclusive with --with-mlflow.
 #   --timeout-minutes N give up on the run after N minutes (default: 20)
 #   --virtual-node NAME Liqo virtual node in the consumer cluster
 #                       (default: cluster-b)
@@ -113,6 +117,17 @@ warn() {
     printf '%s! %s%s\n' "$C_WARN" "$*" "$C_RESET"
 }
 
+# Is the provider manager daemon (tools/multicloud-manager.sh) running? It
+# holds a flock on STATE_DIR/manager.lock for its whole life, so being able to
+# take that lock means no daemon is running. This distinguishes "nothing will
+# provision a GPU for us" from "the manager is waiting for exactly this pod".
+manager_running() {
+    local lock="${STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/mlops-multicloud}/manager.lock"
+    [[ -f "$lock" ]] || return 1
+    command -v flock >/dev/null 2>&1 || return 1
+    ! flock -n "$lock" true 2>/dev/null
+}
+
 # step: numbered banner; a blank line before it keeps the steps apart.
 step() {
     STEP=$((STEP + 1))
@@ -124,6 +139,7 @@ trap 'printf "%sERROR: quick demo failed at line %s%s\n" "$C_ERR" "${LINENO}" "$
 
 # ===== arguments =====
 WITH_MLFLOW=false
+GPU=false
 VIRTUAL_NODE="${VIRTUAL_NODE:-${PROVIDER_CLUSTER_ID:-$VIRTUAL_NODE_DEFAULT}}"
 PROVIDER_KUBECONFIG="${PROVIDER_KUBECONFIG:-$PROVIDER_KUBECONFIG_DEFAULT}"
 PYTHON_BASE="${PYTHON_BASE:-python3}"
@@ -134,6 +150,7 @@ while [[ $# -gt 0 ]]; do
         "")                   shift ;;
         -h|--help)            usage; exit 0 ;;
         --with-mlflow)        WITH_MLFLOW=true; PY_ARGS+=(--with-mlflow); shift ;;
+        --gpu)                GPU=true; PY_ARGS+=(--gpu); shift ;;
         --timeout-minutes)    PIPELINE_TIMEOUT_MINUTES="$2"; PY_ARGS+=(--timeout-minutes "$2"); shift 2 ;;
         --virtual-node)       VIRTUAL_NODE="$2"; shift 2 ;;
         --provider-vc)        PROVIDER_KUBECONFIG="$2"; shift 2 ;;
@@ -147,6 +164,13 @@ while [[ $# -gt 0 ]]; do
         *)                    die "unexpected argument: $1 (see --help)" ;;
     esac
 done
+
+# The GPU train step has no MLflow logging (see build_pipeline in
+# pipelines/quick_demo/pipeline.py); say so up front instead of failing in
+# submit_quick.
+if $GPU && $WITH_MLFLOW; then
+    die "--gpu and --with-mlflow are mutually exclusive (the GPU train step does not log to MLflow)"
+fi
 
 # ===== (1) preflight (consumer) =====
 step "checking prerequisites (consumer)"
@@ -171,6 +195,48 @@ Run the port-forward in another terminal first:
   kubectl port-forward svc/ml-pipeline-ui -n kubeflow 8080:80"
 fi
 note "KFP UI reachable at ${KFP_UI_URL}"
+
+# The GPU train step requests one nvidia.com/gpu extended resource. If a
+# peered provider advertises no GPU the run would just sit in Pending until
+# the timeout, so fail fast - unless the provider manager is running, where
+# the pending pod IS the trigger: the manager provisions the GPU provider on
+# demand (EMPTY/DORMANT -> ACTIVATING -> READY).
+if $GPU; then
+    GPU_AVAILABLE=""
+    if kubectl get node "${VIRTUAL_NODE}" >/dev/null 2>&1; then
+        GPU_AVAILABLE="$(kubectl get node "${VIRTUAL_NODE}" \
+            -o jsonpath='{.status.allocatable.nvidia\.com/gpu}' 2>/dev/null || true)"
+    fi
+    if [[ -z "$GPU_AVAILABLE" || "$GPU_AVAILABLE" == "0" ]]; then
+        manager_running || die "no provider with a GPU is peered (virtual node ${VIRTUAL_NODE} is missing or advertises no nvidia.com/gpu) - the GPU step would hang in Pending.
+Provision it with 'multicloud-setup.sh --gpu' (or CREATE_KIND=gpu in tools/multicloud.conf), or start
+the manager (tools/mcctl.sh start) to provision it on demand (see docs/quick-demo.md, GPU variant)."
+        if [[ "${AUTO_CREATE:-true}" == "true" ]]; then
+            note "no GPU provider peered yet - the manager will provision it while the train pod stays Pending"
+        else
+            note "no GPU provider peered yet, and AUTO_CREATE=false - force it with: tools/mcctl.sh demand"
+        fi
+        note "watch: tools/mcctl.sh status (bootstrap takes ~10 min; pass --timeout-minutes 40 if needed)"
+    else
+        note "virtual node ${VIRTUAL_NODE} advertises nvidia.com/gpu=${GPU_AVAILABLE}"
+    fi
+    # Liqo's ShadowPod webhook does not free the peering quota for finished
+    # pods (liqo issue #3137): after a --gpu run its Succeeded/Failed pods
+    # keep the nvidia.com/gpu quota used and the next run's train step is
+    # rejected with "peering nvidia.com/gpu quota usage exceeded". Delete the
+    # finished pods of earlier quick-demo runs before submitting (look at
+    # their logs in the KFP UI first if you still need them).
+    STALE_PODS="$(kubectl get pods -n kubeflow -o json 2>/dev/null \
+        | jq -r '.items[]
+            | select(.metadata.name | startswith("quick-demo-pipeline-"))
+            | select(.status.phase == "Succeeded" or .status.phase == "Failed")
+            | .metadata.name' || true)"
+    if [[ -n "$STALE_PODS" ]]; then
+        note "deleting $(wc -l <<<"$STALE_PODS") finished pod(s) of earlier quick-demo runs to free the GPU quota"
+        xargs -r kubectl delete pod -n kubeflow --ignore-not-found <<<"$STALE_PODS" >/dev/null
+        sleep 15  # shadowpod deletion cascades asynchronously before the quota frees
+    fi
+fi
 
 # ===== (2) python environment =====
 # submit_quick only needs kfp 1.8.x locally (the components run in-cluster).

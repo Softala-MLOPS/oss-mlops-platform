@@ -1,0 +1,78 @@
+# ===== offload-admission-policy.yaml =====
+# Lets a GPU pod wait for a provider that does not exist yet.
+#
+# Liqo taints every virtual node with 'virtual-node.liqo.io/not-allowed' and
+# injects the matching toleration at pod ADMISSION time. A pod created while
+# no provider is peered therefore never gets the toleration and can never be
+# scheduled onto the provider that its own Pending state later triggers.
+#
+# This policy adds that toleration (plus the runtimeClassName the k3s provider
+# needs) to GPU pods at admission time, so the pod survives the provisioning
+# and schedules as soon as the virtual node appears. It uses built-in
+# Kubernetes CEL admission (MutatingAdmissionPolicy, GA since 1.34) which
+# avoids more complicated solutions like webhooks.
+#
+# Installed by tools/consumer-setup.sh, together with the namespace label
+# 'mlops.offload/enabled=true' that it matches on.
+# ===========================
+
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: offload-gpu-pods
+spec:
+  # If the expressions cannot be evaluated the pod is admitted unchanged -
+  # i.e. exactly the behaviour before this policy existed. Never block pods.
+  failurePolicy: Ignore
+  reinvocationPolicy: Never
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+  matchConditions:
+    # Only pods that actually ask for a GPU: no other pod's schedulability is
+    # changed by this policy. (The namespaces are selected by the binding's
+    # namespaceSelector - the label 'mlops.offload/enabled=true', set by
+    # consumer-setup.sh.)
+    - name: requests-gpu
+      expression: >-
+        object.spec.containers.exists(c,
+          (has(c.resources) && has(c.resources.limits) &&
+           'nvidia.com/gpu' in c.resources.limits) ||
+          (has(c.resources) && has(c.resources.requests) &&
+           'nvidia.com/gpu' in c.resources.requests))
+  mutations:
+    # JSON patch rather than applyConfiguration: the cluster's
+    # DefaultTolerationSeconds plugin has already added tolerations to the pod,
+    # and structured-merge-diff cannot convert those typed entries.
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: >-
+          has(object.spec.tolerations)
+            ? [JSONPatch{op: 'add', path: '/spec/tolerations/-',
+                 value: Object.spec.tolerations{key: 'virtual-node.liqo.io/not-allowed',
+                                                operator: 'Exists', effect: 'NoExecute'}}]
+            : [JSONPatch{op: 'add', path: '/spec/tolerations',
+                 value: [Object.spec.tolerations{key: 'virtual-node.liqo.io/not-allowed',
+                                                 operator: 'Exists', effect: 'NoExecute'}]}]
+    # The provider is k3s: containerd only injects the NVIDIA driver libraries
+    # for runtimeClassName: nvidia. An explicitly requested class is kept.
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: >-
+          has(object.spec.runtimeClassName)
+            ? []
+            : [JSONPatch{op: 'add', path: '/spec/runtimeClassName', value: 'nvidia'}]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: offload-gpu-pods
+spec:
+  policyName: offload-gpu-pods
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        mlops.offload/enabled: "true"

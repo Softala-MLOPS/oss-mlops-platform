@@ -11,7 +11,10 @@ set -euo pipefail
 #   2. checks cluster access (kubectl + a reachable consumer cluster)
 #   3. installs (or upgrades) Liqo on the consumer cluster, auto-detecting the
 #      pod and service CIDRs when they are not configured
-#   4. verifies the result (client version == server version == LIQO_VERSION)
+#   4. installs the offload admission policy (tools/offload-admission-policy.yaml),
+#      so a GPU pod can WAIT for a provider that does not exist yet instead of
+#      having to be recreated after it appears
+#   5. verifies the result (client version == server version == LIQO_VERSION)
 #
 # This is the single place for consumer-side tool downloads/installs. The
 # provider VM's own bootstrap (k3s, kubectl, liqoctl, ...) stays in
@@ -61,6 +64,7 @@ unset _liqo_version_override
 CONSUMER_CLUSTER_ID="${CONSUMER_CLUSTER_ID:-kind-mlops-platform}"
 POD_CIDR="${POD_CIDR:-}"
 SERVICE_CIDR="${SERVICE_CIDR:-}"
+OFFLOAD_NAMESPACES="${OFFLOAD_NAMESPACES:-kubeflow mlflow}"
 
 CHECK_ONLY=false
 FORCE=false
@@ -370,10 +374,71 @@ install_liqo() {
     note "Liqo ${server} installed on the consumer"
 }
 
+# ===== offload admission policy =====
+
+cluster_serves_mutation_policy() {
+    kubectl api-resources --api-group=admissionregistration.k8s.io 2>/dev/null \
+        | awk '{print $1}' | grep -qx mutatingadmissionpolicies
+}
+
+# GPU pods must be able to wait for a provider that does not exist yet: Liqo
+# injects the virtual-node toleration at pod ADMISSION time, so a pod created
+# before the peering can never schedule onto the provider it triggered. The
+# policy (pure CEL, no webhook) adds that toleration - and the runtimeClassName
+# the k3s provider needs - to GPU pods in the namespaces labelled here.
+install_offload_policy() {
+    local policy="${SCRIPT_DIR}/offload-admission-policy.yaml" ns
+
+    if ! cluster_serves_mutation_policy; then
+        note "cluster does not serve MutatingAdmissionPolicy (needs Kubernetes >= 1.34)"
+        note "  GPU pods must then be created after the provider is peered"
+        return 0
+    fi
+    [[ -f "$policy" ]] || die "policy manifest not found: $policy"
+
+    # The policy sets runtimeClassName: nvidia, and the API server rejects pods
+    # naming a RuntimeClass that does not exist - so install the stub first
+    # (it never runs on the consumer; the pod only runs on the provider).
+    kubectl apply -f - >/dev/null <<'EOF'
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: nvidia
+handler: nvidia
+EOF
+
+    for ns in $OFFLOAD_NAMESPACES; do
+        if kubectl get ns "$ns" >/dev/null 2>&1; then
+            kubectl label ns "$ns" mlops.offload/enabled=true --overwrite >/dev/null
+            note "labelled namespace ${ns} (GPU pods there wait for the provider)"
+        else
+            note "namespace ${ns} does not exist yet - label it to enable GPU demand there"
+        fi
+    done
+
+    kubectl apply -f "$policy" >/dev/null \
+        || die "could not apply ${policy}"
+    note "offload admission policy installed"
+}
+
+check_offload_policy() {
+    if ! cluster_serves_mutation_policy; then
+        note "WARNING: cluster does not serve MutatingAdmissionPolicy (Kubernetes < 1.34)"
+        note "  GPU pods must be created after the provider is peered"
+        return 0
+    fi
+    if ! kubectl get mutatingadmissionpolicy offload-gpu-pods >/dev/null 2>&1 \
+        || ! kubectl get mutatingadmissionpolicybinding offload-gpu-pods >/dev/null 2>&1; then
+        note "WARNING: offload admission policy is not installed - GPU pods cannot wait for a provider"
+        note "  fix: ${SCRIPT_DIR}/consumer-setup.sh"
+    fi
+}
+
 # ===== main =====
 
 if $CHECK_ONLY; then
     check_local_installation
+    check_offload_policy
     note "local installation on the consumer is present: jq, Verda CLI, liqoctl and Liqo ${LIQO_VERSION}"
     exit 0
 fi
@@ -388,6 +453,9 @@ require_cluster
 
 step "installing/checking Liqo on the consumer"
 install_liqo
+
+step "installing the offload admission policy (GPU pods wait for the provider)"
+install_offload_policy
 
 step "verifying the local installation"
 check_local_installation
