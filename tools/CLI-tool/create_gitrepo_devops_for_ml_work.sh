@@ -28,6 +28,7 @@ while true; do
     echo "Select the platform:"
     echo "1) GitHub"
     echo "2) GitLab"
+    echo "3) Bitbucket"
     read -p "Enter your choice: " platform_choice
 
     case $platform_choice in
@@ -39,13 +40,17 @@ while true; do
             platform="gitlab"
             break
             ;;
+        3)
+            platform="bitbucket"
+            break
+            ;;
         *)
-            echo "Invalid choice. Please select 1 for GitHub or 2 for GitLab."
+            echo "Invalid choice. Please select 1 for GitHub, 2 for GitLab or 3 for Bitbucket."
             ;;
     esac
 done
 
-read -p "Enter the organization name: " org_name
+read -p "Enter the organization name (Bitbucket: workspace slug): " org_name
 
 if [[ -z "$org_name" ]]; then
     echo "Cannot continue without organization name!"
@@ -68,11 +73,12 @@ while true; do
     echo "Select an option:"
     echo "Which script(s) would you like to run?"
     echo "1) Configure Github (GH) for the tool (configure_gh.py)"
-    echo "2) Create configuration repo for one or more ML project working repos (create_config_repo.py)"
+    echo "2) Create only a configuration repo (create_config_repo.py)"
     echo "3) Create one ML project working repo based on a configuration repo (create_working_repo.py)"
-    echo "4) Both (step 3 is based on config repo created in step 2) 🟢 RECOMMENDED 🟢"
+    echo "4) Both (step 3 is based on config repo created in step 2) [default]"
     echo "5) Exit"
-    read -p "Enter your choice: " choice
+    read -p "Enter your choice [4]: " choice
+    choice=${choice:-4}
 
     case $choice in
         1)
