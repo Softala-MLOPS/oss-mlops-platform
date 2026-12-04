@@ -558,6 +558,9 @@ reconcile() {
             else
                 set_state "READY"
             fi
+            # Drop notes left over from a previous failure/teardown (e.g.
+            # "VM exists ... but is not peered"); they are wrong now.
+            set_note ""
         else
             # The API call failed. Do not guess: keep the current state and
             # make the idle path skip this tick (see tick's activity block).

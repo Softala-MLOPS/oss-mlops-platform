@@ -601,25 +601,110 @@ offload_namespace() {
     liqoctl offload namespace "$ns" "$@"
 }
 
-# A replaced/dead provider VM leaves a NotReady Liqo virtual node behind; the
-# peering step would then skip ("already present") and never connect to the
-# new one. Such stale state is removed with liqo-cleanup.sh before peering.
+# A replaced/dead provider VM leaves stale Liqo peering state behind: a NotReady
+# virtual node and/or a ForeignCluster/Identity/Renew still pointing at the
+# previous public IP. 'liqoctl peer' then reuses that state and waits forever
+# for a ResourceSlice authentication that can never succeed. Remove it before
+# peering unless the existing peering is Ready *and* points at the endpoint in
+# the fresh provider kubeconfig.
+#
+# The peering objects outlive the virtual node (a failed activation leaves them
+# behind even though 'kubectl get node' returns nothing), so the endpoint check
+# must not depend on the node existing.
 clear_stale_provider_state() {
-    kubectl get node "$CLUSTER_ID" >/dev/null 2>&1 || return 0
-    if [[ "$(kubectl get node "$CLUSTER_ID" \
-            -o jsonpath='{.metadata.labels.liqo\.io/type}' 2>/dev/null)" != "virtual-node" ]]; then
+    local expected ep entry ready="" stale_reason=""
+    local node_exists=false fc_exists=false stale=false
+
+    kubectl get node "$CLUSTER_ID" >/dev/null 2>&1 && node_exists=true
+    kubectl get foreignclusters.core.liqo.io "$CLUSTER_ID" >/dev/null 2>&1 && fc_exists=true
+
+    # A node with our name that is not a Liqo virtual node is not ours.
+    if $node_exists \
+        && [[ "$(kubectl get node "$CLUSTER_ID" \
+                -o jsonpath='{.metadata.labels.liqo\.io/type}' 2>/dev/null)" != "virtual-node" ]]; then
         return 0
     fi
-    local ready
-    ready="$(kubectl get node "$CLUSTER_ID" \
-        -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)"
-    [[ "$ready" == "True" ]] && return 0
-    log "virtual node $CLUSTER_ID is stale (Ready=${ready:-unknown}) - cleaning old peering state"
+
+    expected="$(kubectl config view --kubeconfig "$OUT" --minify \
+        -o jsonpath='{.clusters[0].cluster.server}' 2>/dev/null || true)"
+    expected="${expected%/}"
+
+    # Endpoints Liqo recorded for this peer. Any value that differs from the
+    # provider we are about to peer with is stale.
+    local -a observed=()
+    ep="$(kubectl get foreignclusters.core.liqo.io "$CLUSTER_ID" \
+        -o jsonpath='{.status.apiServerUrl}' 2>/dev/null || true)"
+    [[ -n "$ep" ]] && observed+=("ForeignCluster=${ep%/}")
+    ep="$(kubectl get identities.authentication.liqo.io -n "$TENANT_NS" \
+        "controlplane-${CLUSTER_ID}" \
+        -o jsonpath='{.spec.authParams.apiServer}' 2>/dev/null || true)"
+    [[ -n "$ep" ]] && observed+=("Identity=${ep%/}")
+    ep="$(kubectl get renews.authentication.liqo.io -n "$TENANT_NS" \
+        "controlplane-${CLUSTER_ID}" \
+        -o jsonpath='{.status.authParams.apiServer}' 2>/dev/null || true)"
+    [[ -n "$ep" ]] && observed+=("Renew=${ep%/}")
+    # The tenant kubeconfig secret is what the controllers use to reach the
+    # provider. It kept the old IP in the incident even though the provider
+    # Tenant reported the new one.
+    ep="$(kubectl get secret -n "$TENANT_NS" "kubeconfig-controlplane-${CLUSTER_ID}" \
+        -o jsonpath='{.data.kubeconfig}' 2>/dev/null \
+        | base64 -d 2>/dev/null \
+        | awk '/^[[:space:]]*server:/{print $2; exit}' || true)"
+    [[ -n "$ep" ]] && observed+=("KubeconfigSecret=${ep%/}")
+
+    if [[ -n "$expected" ]]; then
+        for entry in ${observed[@]+"${observed[@]}"}; do
+            if [[ "${entry#*=}" != "$expected" ]]; then
+                stale=true
+                stale_reason+=" ${entry}"
+            fi
+        done
+    fi
+
+    if $node_exists; then
+        ready="$(kubectl get node "$CLUSTER_ID" \
+            -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)"
+        if [[ "$ready" != "True" ]]; then
+            stale=true
+            stale_reason+=" node=Ready:${ready:-unknown}"
+        fi
+    elif $fc_exists || [[ ${#observed[@]} -gt 0 ]]; then
+        # No virtual node left, but Liqo still has peering objects from a
+        # previous/recreated provider: a fresh 'liqoctl peer' would reuse them.
+        stale=true
+        stale_reason+=" node=missing peering-objects-present"
+    fi
+
+    # Nothing to clean: a genuinely fresh start.
+    if ! $node_exists && ! $fc_exists && [[ ${#observed[@]} -eq 0 ]]; then
+        return 0
+    fi
+    # Existing peering is Ready and matches the provider: keep it.
+    if ! $stale; then
+        return 0
+    fi
+
+    log "stale peering state for $CLUSTER_ID detected (${stale_reason# }) - cleaning it before peering"
     [[ -x "${SCRIPT_DIR}/liqo-cleanup.sh" ]] \
         || die "stale Liqo state detected but ${SCRIPT_DIR}/liqo-cleanup.sh is missing"
-    "${SCRIPT_DIR}/liqo-cleanup.sh"
+    # Pass the freshly fetched kubeconfig explicitly: a stale copy elsewhere on
+    # disk (or the previous VM's IP) must not be used for unpeering.
+    REMOTE_KUBECONFIG="$OUT" "${SCRIPT_DIR}/liqo-cleanup.sh"
+
+    # The cleanup deletes with --wait=false for the node; give it a moment to
+    # actually disappear before declaring the state clean.
+    for _ in $(seq 1 6); do
+        if ! kubectl get node "$CLUSTER_ID" >/dev/null 2>&1 \
+            && ! kubectl get foreignclusters.core.liqo.io "$CLUSTER_ID" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 5
+    done
     kubectl get node "$CLUSTER_ID" >/dev/null 2>&1 \
         && die "virtual node $CLUSTER_ID still present after cleanup - inspect it manually"
+    if kubectl get foreignclusters.core.liqo.io "$CLUSTER_ID" >/dev/null 2>&1; then
+        die "ForeignCluster $CLUSTER_ID still present after cleanup - inspect it manually"
+    fi
     note "stale peering state removed"
 }
 
