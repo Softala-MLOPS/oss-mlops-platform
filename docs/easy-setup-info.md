@@ -121,7 +121,7 @@ with instructions before creating a billable provider VM.
   start is to run it once and adjust from there. Defaults (instance type,
   location, image, key, timeouts) live in `tools/multicloud.conf`.
 - Provisioning is fully non-interactive. This is done using the [verda cli tool](https://docs.verda.com/cli/).
-- The consumer's SSH public key is registered on Verda automatically. You may need to create a keypair first with `ssh-keygen` if you don't have one.
+- The consumer's SSH public key is registered on Verda automatically. `tools/configure.sh` offers to generate an ed25519 keypair (no passphrase, so unattended activation works) when none exists; an existing key is reused. To create one manually: `ssh-keygen -t ed25519`.
 - The instance is reused when you re-run the script (looked up by its hostname,
   `cluster-b` by default). Billing starts when the instance is created.
 

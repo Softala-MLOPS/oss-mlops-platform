@@ -33,9 +33,9 @@ EMPTY ─── demand (persisted, allowed) ──▶ ACTIVATING ──▶ READY
 ```
 
 States (`state.json`): `EMPTY` (no VM), `DORMANT` (VM exists but unpeered /
-powered off), `READY` (peered, no active pods), `BUSY` (workload pods
-scheduled on the provider's virtual node), `ACTIVATING`, `DEACTIVATING`,
-`STOPPED`.
+powered off), `READY` (peered, no active pods), `BUSY` (real offloaded
+workload pods running or pending on the provider's virtual node),
+`ACTIVATING`, `DEACTIVATING`, `STOPPED`.
 
 ## The trigger rule: demand goes to the idle VM first
 
@@ -82,17 +82,37 @@ cooldowns and `AUTO_CREATE`, never `MAX_PROVIDERS`.
 
 ### Busy VMs are never torn down
 
-The idle teardown only fires after `MONITOR_IDLE_MINUTES` of zero
-Running/Pending **workload pods scheduled on the provider's virtual node**. A
-provider running jobs stays `BUSY` and untouched by the timer, so jobs only
-ever see the VM disappear because of inactivity (or an explicit manual
-teardown).
+The idle teardown only fires after `MONITOR_IDLE_MINUTES` of zero real
+offloaded **workload pods**. A provider running jobs stays `BUSY` and
+untouched by the timer, so jobs only ever see the VM disappear because of
+inactivity (or an explicit manual teardown).
+
+A pod counts as active only when all of these hold:
+
+- its namespace is offloaded (Liqo `NamespaceOffloading` with phase `Ready`,
+  unioned with `OFFLOAD_NAMESPACES` as a fallback);
+- `spec.nodeName` is exactly the provider cluster ID;
+- it is `Running` or `Pending`;
+- its `status.reason` is not `OffloadingBackOff`.
+
+The namespace restriction and the `OffloadingBackOff` exclusion matter
+because Liqo also assigns system DaemonSets (`kindnet`, `kube-proxy`, ...) to
+a virtual node. Those pods are `Pending` with reason `OffloadingBackOff` and
+never run on the provider; counting them made an idle provider look busy
+forever.
 
 The check matches `spec.nodeName` exactly against the provider cluster ID.
 It does not grep the whole `kubectl get pods -o wide` line: Liqo's own tenant
 objects contain the provider ID in their namespace/name (`liqo-tenant-<id>`),
-which made an idle but correctly peered provider look busy forever. The
-standalone `monitor-verda-activity.sh` uses the same exact-node rule.
+which also made an idle but correctly peered provider look busy. The
+standalone `monitor-verda-activity.sh` uses the same shared rule from
+`provider-activity.sh`.
+
+If the `kubectl` pod query fails, activity is treated as **unknown**, not
+idle: the manager keeps its current state, pauses the idle timer and records
+a note, and the standalone monitor resets its timer. A temporarily
+unreachable API therefore cannot tear down a provider that may be running
+jobs.
 
 ## Monitoring off
 
@@ -166,6 +186,7 @@ Where the different failures come from:
 |---|---|
 | `Verda API could not be contacted - cannot verify the provider slot count` | verda CLI missing/not on PATH, bad credentials, or Verda down. New VMs are NOT created in this case (the slot check protects the cap); the log in `manager.log` has the raw error. Install the local tools with `tools/consumer-setup.sh`. |
 | `no inventory available` / zone errors in `reason:` | Verda has no capacity for the configured instance kind/zone/pricing (e.g. all spot GPUs taken). Fix: change `CREATE_KIND` / `CREATE_PRICING` / zone in `tools/multicloud.conf`, or wait - the manager retries automatically after a short cooldown (min 300 s per failure). |
+| `no SSH public key found` in `reason:` | no usable keypair on the consumer machine. Re-run `tools/configure.sh` and accept the key generation offer, or create one with `ssh-keygen -t ed25519`; the public key is registered on Verda automatically. |
 | `activation log missing or never written` | the setup script died before producing output - run `tools/multicloud-setup.sh` by hand and check `manager.log`. |
 
 Manual `mcctl demand` is an explicit activation request, not a demand *hint*:

@@ -88,8 +88,9 @@ started, but it makes the output of the commands much easier to read.
 - [ ] **A Verda account** with Cloud API credentials
       (Verda console → *Credentials → Cloud API credentials*). The tools create
       and delete the provider VM through the Verda API.
-- [ ] **An SSH keypair** on the platform machine (`ssh-keygen` if you don't have
-      one). The public key is registered on Verda automatically.
+- [ ] **An SSH keypair** on the platform machine. The public key is registered
+      on Verda automatically; `configure.sh` offers to generate an ed25519
+      keypair if none exists, and reuses an existing key.
 - [ ] **`kubectl`, `git`, `curl`, `python3`** on the platform machine, with
       `kubectl` pointed at the platform cluster.
 - [ ] **Awareness of billing.** The provider VM costs money from creation until

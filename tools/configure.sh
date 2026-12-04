@@ -27,6 +27,10 @@ set -euo pipefail
 # Secrets are never written to the config: Verda API credentials live via
 # 'verda auth login' or VERDA_CLIENT_ID / VERDA_CLIENT_SECRET.
 #
+# If no usable SSH public key is found in ~/.ssh, the wizard offers to generate
+# an ed25519 keypair there (no passphrase, so unattended provider activation
+# works). Existing keys are reused and never overwritten.
+#
 # The local consumer installation question comes first. With
 # CONSUMER_INSTALL=true, tools/consumer-setup.sh runs immediately - before the
 # remaining questions - so later parts of the wizard can rely on jq and the
@@ -91,6 +95,76 @@ expand_path() {
     v="$(sanitize "$1")"
     case "$v" in "~"|"~/"*) v="${HOME}${v#\~}" ;; esac
     printf '%s' "$v"
+}
+
+# SSH key handling =====
+# Provider provisioning registers a public key on Verda and then reaches the
+# fresh VM as root with plain ssh/scp (no -i), so the matching private key must
+# be in a standard ~/.ssh identity path. Mirror the candidate order used by
+# tools/multicloud-setup.sh exactly.
+ssh_public_key_path() {
+    local candidate
+    if [[ -n "${SSH_PUBLIC_KEY_FILE:-}" ]]; then
+        [[ -r "$SSH_PUBLIC_KEY_FILE" && -s "$SSH_PUBLIC_KEY_FILE" ]] \
+            && printf '%s' "$SSH_PUBLIC_KEY_FILE"
+        return 0
+    fi
+    for candidate in "${HOME}/.ssh/id_ed25519.pub" \
+                     "${HOME}/.ssh/id_ecdsa.pub" \
+                     "${HOME}/.ssh/id_rsa.pub"; do
+        [[ -s "$candidate" ]] && { printf '%s' "$candidate"; return 0; }
+    done
+    return 0
+}
+
+# Set SSH_KEY_SUMMARY for the final summary. Interactive runs are offered a
+# keypair when none exists; --non-interactive only warns because generating a
+# private key is a side effect, not a configuration value.
+ensure_ssh_key() {
+    local existing
+    existing="$(ssh_public_key_path)"
+    if [[ -n "$existing" ]]; then
+        note "SSH public key: ${C_VAL}${existing}${C_RESET} (registered on Verda automatically at activation)"
+        SSH_KEY_SUMMARY="$existing"
+        return 0
+    fi
+    if [[ -n "${SSH_PUBLIC_KEY_FILE:-}" ]]; then
+        warn "WARNING: SSH_PUBLIC_KEY_FILE '${SSH_PUBLIC_KEY_FILE}' is missing, empty or not readable;"
+        warn "provider provisioning will fail until it exists."
+        SSH_KEY_SUMMARY="MISSING (${SSH_PUBLIC_KEY_FILE})"
+        return 0
+    fi
+    if $NONINTERACTIVE; then
+        warn "WARNING: no SSH public key found in \${HOME}/.ssh;"
+        warn "provider activation will fail until you create one with:"
+        warn "  ssh-keygen -t ed25519"
+        SSH_KEY_SUMMARY="MISSING - create one with ssh-keygen"
+        return 0
+    fi
+
+    ask_yn GEN_SSH_KEY \
+        "No SSH keypair found in ~/.ssh. Generate an ed25519 keypair now (no passphrase, needed for unattended setup)?" \
+        true
+    if [[ "$GEN_SSH_KEY" != true ]]; then
+        warn "no SSH keypair: 'mcctl demand' will fail until you create one with:"
+        warn "  ssh-keygen -t ed25519"
+        SSH_KEY_SUMMARY="MISSING - create one with ssh-keygen"
+        return 0
+    fi
+
+    command -v ssh-keygen >/dev/null 2>&1 \
+        || die "ssh-keygen not found; install the OpenSSH client and re-run"
+    mkdir -p "${HOME}/.ssh" && chmod 700 "${HOME}/.ssh" \
+        || die "cannot create/secure ${HOME}/.ssh"
+    [[ ! -e "${HOME}/.ssh/id_ed25519" ]] \
+        || die "${HOME}/.ssh/id_ed25519 exists but its .pub is missing; fix that keypair first"
+    log "generating an ed25519 SSH keypair in ${HOME}/.ssh (no passphrase)"
+    if ! ssh-keygen -q -t ed25519 -N '' \
+            -C "mlops-multicloud@$(hostname)" -f "${HOME}/.ssh/id_ed25519"; then
+        die "ssh-keygen failed; create a key manually with: ssh-keygen -t ed25519"
+    fi
+    note "generated SSH keypair: ${C_VAL}${HOME}/.ssh/id_ed25519${C_RESET} (+ .pub)"
+    SSH_KEY_SUMMARY="${HOME}/.ssh/id_ed25519.pub (generated)"
 }
 
 # Prompt helpers. Every question prints current/default value; --advanced
@@ -242,6 +316,7 @@ CONSUMER_INSTALL_SCRIPT="${CONSUMER_INSTALL_SCRIPT:-${SCRIPT_DIR}/consumer-setup
 PROVIDER_KUBECONFIG="${PROVIDER_KUBECONFIG:-${HOME}/cluster-b.yaml}"
 GPU_COUNT="${GPU_COUNT:-1}"
 SSH_PUBLIC_KEY_FILE="${SSH_PUBLIC_KEY_FILE:-}"
+SSH_KEY_SUMMARY=""
 INSTANCE_TYPE="${INSTANCE_TYPE:-}"
 LOCATION_CODE="${LOCATION_CODE:-}"
 IMAGE_SLUG="${IMAGE_SLUG:-}"
@@ -538,20 +613,10 @@ for __numvar in MAX_PROVIDERS OS_VOLUME_SIZE CPU_COUNT MEM_GB GPU_COUNT \
     [[ "$__val" =~ ^[0-9]+$ ]] || die "${__numvar} must be a whole number (got '${__val}')"
 done
 
-if [[ -n "${SSH_PUBLIC_KEY_FILE}" && ! -r "${SSH_PUBLIC_KEY_FILE}" ]]; then
-    warn "WARNING: SSH_PUBLIC_KEY_FILE '${SSH_PUBLIC_KEY_FILE}' is not readable;"
-    warn "provisioning falls back to the first key in \${HOME}/.ssh or fails."
-fi
-if [[ -z "${SSH_PUBLIC_KEY_FILE}" && "${CREATE_KIND}" == "gpu" ]]; then
-    local_key_missing=true
-    for candidate in "${HOME}/.ssh/id_ed25519.pub" "${HOME}/.ssh/id_ecdsa.pub" "${HOME}/.ssh/id_rsa.pub"; do
-        [[ -s "$candidate" ]] && { local_key_missing=false; break; }
-    done
-    if $local_key_missing; then
-        warn "WARNING: no SSH public key found in \${HOME}/.ssh - create one with:"
-        warn "  ssh-keygen -t ed25519"
-    fi
-fi
+# A usable keypair is a provisioning prerequisite: without it, 'mcctl demand'
+# fails later in the background. Tell the user now while the wizard can still
+# fix it.
+ensure_ssh_key
 
 # credentials sanity note (only relevant when provisioning):
 if [[ -n "${VERDA_CLIENT_ID:-}" && -n "${VERDA_CLIENT_SECRET:-}" ]] \
@@ -588,6 +653,7 @@ else
     sumline "CONSUMER_INSTALL" "false"
 fi
 sumline "Liqo version" "$LIQO_VERSION (tools/liqo-version.conf)"
+sumline "SSH public key" "$SSH_KEY_SUMMARY"
 sumline "config file" "$CONFIG_FILE"
 echo
 

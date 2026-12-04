@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 
 # --- Monitor Verda provider activity (consumer side) ---
-# Watches the provider (Verda) node for Running or Pending workload pods.
-# When no active workload is seen for the idle timeout, the provider VM is
-# handed over to liqo-cleanup.sh with the after-idle action from
-# tools/multicloud.conf (delete-vm stops Verda billing, power-off does not).
+# Watches the provider (Verda) node for real offloaded workload pods (Running
+# or Pending in an offloaded namespace; Liqo OffloadingBackOff placeholders
+# such as system DaemonSets are ignored). When no active workload is seen for
+# the idle timeout, the provider VM is handed over to liqo-cleanup.sh with the
+# after-idle action from tools/multicloud.conf (delete-vm stops Verda billing,
+# power-off does not). The activity rule is shared with the manager through
+# provider-activity.sh; a failed kubectl query pauses the timer instead of
+# looking idle.
 #
 # This script should be started last in the instance setup. Limits normally
 # come from tools/multicloud.conf (written once by tools/configure.sh).
@@ -47,11 +51,14 @@ CONFIG_CHECK_INTERVAL_SEC="${MONITOR_CHECK_INTERVAL_SEC:-15}"
 CONFIG_IDLE_ACTION="${IDLE_ACTION:-delete-vm}"
 CONFIG_OFFLOAD_NAMESPACES="${OFFLOAD_NAMESPACES:-kubeflow mlflow}"
 CONFIG_DECOUPLE_SCRIPT="${SCRIPT_DIR}/liqo-cleanup.sh"
+ACTIVITY_HELPER="${SCRIPT_DIR}/provider-activity.sh"
 
 usage() {
-    sed -n '/^# --- Monitor Verda provider/,/^# --- Manual teardown/p' \
-        "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")" \
-        | sed 's/^# \{0,1\}//;  s/# \{1,\}//'
+    awk '
+        /^# --- Monitor Verda provider/ { printing = 1 }
+        printing && /^# ===== shared config/ { exit }
+        printing { sub(/^# ?/, ""); print }
+    ' "${BASH_SOURCE[0]}"
 }
 
 TIMEOUT_MINUTES="${CONFIG_TIMEOUT}"
@@ -72,6 +79,10 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# The shared helper reads PROVIDER_CLUSTER_ID first, so make a -p/--provider
+# override authoritative for this process.
+PROVIDER_CLUSTER_ID="$PROVIDER"
+
 case "$IDLE_ACTION" in
     delete-vm)   CLEANUP_ARGS=(--delete-vm) ;;
     power-off)   CLEANUP_ARGS=(--shutdown-vm) ;;
@@ -83,19 +94,31 @@ if [[ ! -f "$DECOUPLE_SCRIPT" ]]; then
     echo "cleanup script not found at ${DECOUPLE_SCRIPT} (fix with --script)" >&2
     exit 1
 fi
+if [[ ! -f "$ACTIVITY_HELPER" ]]; then
+    echo "activity helper not found at ${ACTIVITY_HELPER}" >&2
+    exit 1
+fi
+# shellcheck source=/dev/null
+. "$ACTIVITY_HELPER"
 
 IDLE_START=0
 
 echo "[$(date)]: Starting provider inactivity monitor (provider: ${PROVIDER}, timeout: ${TIMEOUT_MINUTES}m, poll: ${CHECK_INTERVAL_SEC}s, action: ${IDLE_ACTION})"
 
 while true; do
-  # Workload pods (Running/Pending) scheduled on the provider's virtual node.
-  # Match the NODE column by exact name: grepping the whole '-o wide' line also
-  # matches Liqo objects such as liqo-tenant-<provider>, making an idle provider
-  # look busy and keeping the idle timer from ever firing.
-  ACTIVE_PODS=$(kubectl get pods --all-namespaces --no-headers \
-    -o custom-columns='NS:.metadata.namespace,NAME:.metadata.name,PHASE:.status.phase,NODE:.spec.nodeName' 2>/dev/null | \
-    awk -v node="${PROVIDER}" '$4 == node && ($3 == "Running" || $3 == "Pending") {print $2}')
+  # Real offloaded workload pods only (shared with the manager): offloaded
+  # namespace, exact spec.nodeName match, no OffloadingBackOff placeholders.
+  # rc 1 means the query failed - it is unknown, not idle.
+  if ! ACTIVE_PODS=$(provider_active_pods); then
+    if [ "$IDLE_START" -ne 0 ]; then
+      echo "[$(date)]: Cannot determine provider activity (kubectl failed). Timer reset."
+      IDLE_START=0
+    else
+      echo "[$(date)]: Cannot determine provider activity (kubectl failed). Waiting."
+    fi
+    sleep "$CHECK_INTERVAL_SEC"
+    continue
+  fi
 
   NOW=$(date +%s)
 

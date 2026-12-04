@@ -15,10 +15,12 @@ set -euo pipefail
 #     powered-off VM is started/re-peered (multicloud-setup.sh reuses its
 #     hostname). A NEW VM is only created when none exists and fewer than
 #     MAX_PROVIDERS exist on Verda.
-#   - Activity tracking: Running/Pending workload pods scheduled on the
-#     provider's virtual node (exact spec.nodeName match) keep it BUSY.
-#     Idle for MONITOR_IDLE_MINUTES (only when MONITOR_ENABLED=true) triggers
-#     the configured teardown via liqo-cleanup.sh (IDLE_ACTION).
+#   - Activity tracking: real offloaded workload pods (in an offloaded
+#     namespace, exact spec.nodeName match, not Liqo's OffloadingBackOff
+#     placeholders) keep it BUSY. Idle for MONITOR_IDLE_MINUTES (only when
+#     MONITOR_ENABLED=true) triggers the configured teardown via
+#     liqo-cleanup.sh (IDLE_ACTION). A failed pod query pauses the idle timer
+#     instead of treating the provider as idle.
 #   - Anti-loop bookkeeping: every activation is recorded against the demand
 #     that caused it (the ledger). Demand still unschedulable STABILIZE_SEC
 #     after the activation is marked unsatisfiable and stops counting as
@@ -84,11 +86,15 @@ STATE_DIR="${STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/mlops-multicloud}"
 
 SETUP_SCRIPT="${SCRIPT_DIR}/multicloud-setup.sh"
 CLEANUP_SCRIPT="${SCRIPT_DIR}/liqo-cleanup.sh"
+ACTIVITY_HELPER="${SCRIPT_DIR}/provider-activity.sh"
 STATE_FILE="${STATE_DIR}/state.json"
 SPOOL_DIR="${STATE_DIR}/spool"
 LOCK_FILE="${STATE_DIR}/manager.lock"
 LOG_FILE="${STATE_DIR}/manager.log"
 IDLE_SECONDS=$((MONITOR_IDLE_MINUTES * 60))
+# Set by reconcile() when kubectl cannot tell whether workload pods exist.
+ACTIVITY_UNKNOWN=0
+ACTIVITY_UNKNOWN_NOTE="cannot determine provider activity (kubectl failed); idle teardown paused"
 
 # ===== sanity =====
 
@@ -101,6 +107,10 @@ command -v jq >/dev/null 2>&1     || die "'jq' not found (install it with: tools
 command -v kubectl >/dev/null 2>&1 || die "'kubectl' not found"
 [[ -f "$SETUP_SCRIPT" ]]   || die "setup script not found: $SETUP_SCRIPT"
 [[ -f "$CLEANUP_SCRIPT" ]] || die "cleanup script not found: $CLEANUP_SCRIPT"
+[[ -f "$ACTIVITY_HELPER" ]] \
+    || die "provider activity helper not found: $ACTIVITY_HELPER"
+# shellcheck source=/dev/null
+. "$ACTIVITY_HELPER"
 case "$AUTO_CREATE" in true|false) ;; *) die "AUTO_CREATE must be true or false (got '$AUTO_CREATE')" ;; esac
 case "$IDLE_ACTION" in delete-vm|power-off|unpeer-only) ;; *)
     die "IDLE_ACTION must be delete-vm, power-off or unpeer-only" ;;
@@ -298,17 +308,8 @@ pod_missing_virtual_node_toleration() {  # ns/name
             >/dev/null 2>&1
 }
 
-# Running/Pending workload pods scheduled on the provider's virtual node.
-# Match spec.nodeName exactly. Do NOT grep the '-o wide' output for the
-# cluster ID: Liqo's own objects carry it in their namespace/name (e.g.
-# liqo-tenant-cluster-b), so an idle but peered provider looked BUSY.
-provider_active_pods() {
-    kubectl get pods --all-namespaces --no-headers \
-        -o custom-columns='NS:.metadata.namespace,NAME:.metadata.name,PHASE:.status.phase,NODE:.spec.nodeName' \
-        2>/dev/null \
-        | awk -v node="$PROVIDER_CLUSTER_ID" \
-              '$4 == node && ($3 == "Running" || $3 == "Pending") {print $2}' || true
-}
+# Provider activity (what counts as BUSY) lives in provider-activity.sh so the
+# manager and the standalone monitor use exactly the same definition.
 
 # Demand source: pods in the offloaded namespaces that are Pending AND
 # unschedulable on the consumer ("Insufficient ...", "no GPUs available", ...).
@@ -544,15 +545,24 @@ end_session() {        # $1 final action: nothing|unpeer-only|power-off|delete-v
 
 reconcile() {
     local cur; cur="$(stget '.state')"
+    ACTIVITY_UNKNOWN=0
     case "$cur" in ACTIVATING|DEACTIVATING|STOPPED) return 0 ;; esac
 
     if virtual_node_ready; then
+        local active
         st --arg h "$PROVIDER_HOSTNAME" --arg st "peered" '.vm = ((.vm // {}) + {hostname:$h, status:$st})'
         clear_activation_problem "provider is peered and ready"
-        if [[ -n "$(provider_active_pods)" ]]; then
-            set_state "BUSY"
+        if active="$(provider_active_pods)"; then
+            if [[ -n "$active" ]]; then
+                set_state "BUSY"
+            else
+                set_state "READY"
+            fi
         else
-            set_state "READY"
+            # The API call failed. Do not guess: keep the current state and
+            # make the idle path skip this tick (see tick's activity block).
+            ACTIVITY_UNKNOWN=1
+            log "reconcile: cannot determine provider workload activity; keeping state '${cur}'"
         fi
         return 0
     fi
@@ -811,7 +821,17 @@ tick() {
     fi
 
     # 3) activity / idle (only meaningful when peered)
-    if [[ "$cur" == "READY" ]]; then
+    if [[ "$ACTIVITY_UNKNOWN" == "1" ]]; then
+        # kubectl failed: leave the state untouched and restart the idle timer
+        # on the next successful "no pods" tick. A temporarily unreachable API
+        # must not tear down a provider that may be running jobs.
+        st '.idle_since = 0'
+        set_note "$ACTIVITY_UNKNOWN_NOTE"
+        log "activity unknown (kubectl failed); idle teardown paused"
+    elif [[ "$cur" == "READY" ]]; then
+        if [[ "$(stget '.note')" == "$ACTIVITY_UNKNOWN_NOTE" ]]; then
+            st '.note = ""'
+        fi
         local idle
         idle="$(stget '.idle_since // 0')"
         if [[ "$idle" == "0" || "$idle" == "null" ]]; then
@@ -824,7 +844,14 @@ tick() {
             start_teardown "$IDLE_ACTION" auto
         fi
     elif [[ "$cur" == "BUSY" ]]; then
+        if [[ "$(stget '.note')" == "$ACTIVITY_UNKNOWN_NOTE" ]]; then
+            st '.note = ""'
+        fi
         st '.idle_since = 0'
+    elif [[ "$(stget '.note')" == "$ACTIVITY_UNKNOWN_NOTE" ]]; then
+        # The provider is no longer in a state where activity matters
+        # (EMPTY/DORMANT/...): do not leave the stale uncertainty note behind.
+        st '.note = ""'
     fi
 
     # 4) stale notes + heartbeat + persist

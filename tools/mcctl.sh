@@ -172,7 +172,7 @@ show_status() {
         READY)
             echo "provider VM:  ON - connected, waiting for jobs (state: READY ${dur:+for $dur}; it bills until it is stopped)" ;;
         BUSY)
-            echo "provider VM:  ON - workload pods are running or pending on it (state: BUSY ${dur:+for $dur})" ;;
+            echo "provider VM:  ON - offloaded workload pods are running or pending on it (state: BUSY ${dur:+for $dur})" ;;
         DEACTIVATING)
             echo "provider VM:  TURNING OFF - unpeering/cleaning up (state: DEACTIVATING ${dur:+for $dur})" ;;
         STOPPED)
