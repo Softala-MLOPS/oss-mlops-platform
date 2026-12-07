@@ -1,64 +1,90 @@
-# Easy Multi-Cloud Setup: Info
+# Setup Script Reference
+
+Flags, defaults and the Verda CLI commands that produce valid values. For the
+setup walkthrough, start with [multicloud.md](./multicloud.md).
 
 Related:  
-[multi-cloud-setup.md](./multi-cloud-setup.md) (manual reference)  
-[verda-instance-setup.md](./verda-instance-setup.md)  
-  
-The script:  
-[multicloud-setup.sh](../tools/multicloud-setup.sh)
+[multicloud.md](./multicloud.md) (main guide and setup walkthrough)  
+[provider-manager.md](./provider-manager.md) (automated provider lifecycle)  
+[multi-cloud-setup.md](./multi-cloud-setup.md) (the same setup done by hand)  
+[verda-instance-setup.md](./verda-instance-setup.md) (provider VM in the web console)
 
-## Goal
+## multicloud-setup.sh
 
-Replace the manual multi-cloud setup with one command and ultimately have cluster-b provision and connect itself when external compute is needed, then disappear when idle.
-
-## Usage
+[`../tools/multicloud-setup.sh`](../tools/multicloud-setup.sh) provisions (or
+connects to) the provider VM, bootstraps k3s + Liqo on it and peers it with the
+consumer. Every step is safe to re-run: the VM is reused by hostname, the
+provider bootstrap is idempotent, and a matching Liqo version exits immediately.
 
 ```
 ./multicloud-setup.sh [verda-public-ip] [options]
 ```
 
 - With a public IP: connect to an already provisioned Verda VM.
-- Without a public IP: the VM is provisioned automatically through the Verda
-  API (see below).
+- Without: the VM is provisioned through the Verda API, which needs Cloud API
+  credentials (`verda auth login`). Billing starts when the instance is created
+  and continues until it is deleted.
 - All options and defaults: `./multicloud-setup.sh --help`.
 
-### One-time configuration
+| Flag | Meaning |
+| ---- | ------- |
+| `--gpu` | provider has a GPU (installs the NVIDIA toolkit, patches Liqo) |
+| `--no-inference` | skip offloading `istio-system` (auto-enabled when KServe is detected; needed by the KServe inference step) |
+| `--with-inference` | force the `istio-system` offload on |
+| `--location CODE` | Verda location (default: first one with the type in stock) |
+| `--instance-type TYPE` | Verda instance type (default: cheapest >= 4 vCPU / 16 GB) |
+| `--os SLUG` | OS image (default: Ubuntu 24.04 + newest CUDA with `--gpu`, plain Ubuntu 24.04 otherwise) |
+| `--hostname NAME` | instance hostname (default: `cluster-b`; reused on re-runs) |
+| `--spot` | spot instance instead of on-demand (evictable) |
 
-Run [`tools/configure.sh`](../tools/configure.sh) once per consumer instance
-before the setup scripts. Its first question is whether to run the local
-consumer installation (jq, the Verda CLI, `liqoctl` and Liqo); answering yes
-runs [`tools/consumer-setup.sh`](../tools/consumer-setup.sh) immediately,
-before the remaining questions, so later steps can rely on the Verda CLI being
-available. Whether or not that installation ran, the wizard then requires the
-Verda CLI and asks whether to set up its API credentials (default yes):
-answering yes runs the interactive `verda auth login` wizard (create an API
-key under **Credentials > Cloud API credentials** in the Verda console, then
-enter the profile name, API base URL, client ID and client secret) and verifies
-the result with `verda status`. If the existing credentials already work, the
-wizard keeps them and skips `verda auth login`. It then asks the organizer-facing
-questions -
-what kind of provider instances should be created (CPU/GPU), how they are
-billed (on-demand/spot), whether an idle monitor should tear providers down
-(and after how long, and how), and how many provider VMs may exist - and writes
-everything, including all developer-facing defaults, to
-`tools/multicloud.conf`. Every tool in `tools/` reads that file; precedence is
+### Defaults
 
-    built-in defaults < tools/multicloud.conf < environment < CLI flags
+- Cheapest on-demand instance type with at least 4 vCPU / 16 GB (`CPU_COUNT`,
+  `MEM_GB`), in the first location that has the type in stock.
+- 50 GB OS volume, Ubuntu 24.04 + the newest CUDA version available for the
+  type with `--gpu` (the plain image, not the Docker variant), or plain Ubuntu
+  24.04 without CUDA otherwise - matching
+  [verda-instance-setup.md](./verda-instance-setup.md).
+- Hostname `cluster-b`, reused on re-runs (the instance is looked up by it).
+- The consumer's SSH public key is registered on Verda automatically.
+  [`configure.sh`](../tools/configure.sh) offers to generate an ed25519 keypair
+  (no passphrase, so unattended activation works) when `~/.ssh` has none.
 
-so any single flag or exported variable still overrides the config. Secrets
-(Verda API credentials) are never written to the config, they stay via
-`verda auth login` or `VERDA_CLIENT_ID`/`VERDA_CLIENT_SECRET`. The file is
-gitignored (it is per instance); re-running the wizard regenerates it.
+All of these live in `tools/multicloud.conf`; precedence is
+`built-in defaults < tools/multicloud.conf < environment < CLI flags`.
 
-### Local consumer installation
+### Finding valid values
 
-[`tools/consumer-setup.sh`](../tools/consumer-setup.sh) installs the
-consumer-side parts described in the manual guide: it checks the local
-prerequisites, installs `jq` and the [Verda CLI](https://docs.verda.com/cli/)
-when missing, installs `liqoctl` at the shared Liqo version (replacing a stale
-client such as 1.0.1, which breaks against the 1.2.0 server with a confusing
-error), and installs/upgrades Liqo on the consumer cluster with auto-detected
-pod and service CIDRs. It is idempotent and can be re-run at any time:
+The values to pass come from three `verda` CLI commands (installed by
+`consumer-setup.sh`):
+
+| Flag | Find valid values with |
+| ---- | ---------------------- |
+| `--instance-type` | `verda instance-types` (add `--gpu` for GPU types) |
+| `--location` | `verda availability` (add `--spot` when using `--spot`) |
+| `--os` | `verda images --type TYPE` |
+
+Spot and on-demand have **separate stock lists**, and a type can be in stock in
+only one of them at a time. Check with the variant matching the `--spot` flag
+you pass. The script prints the values it picks when it provisions, so the
+easiest start is to run it once and adjust from there.
+
+Examples:
+
+```
+./multicloud-setup.sh --instance-type CPU.4V.16G --location FIN-01
+./multicloud-setup.sh --instance-type 1V100.4V --spot --gpu
+```
+
+## consumer-setup.sh
+
+[`../tools/consumer-setup.sh`](../tools/consumer-setup.sh) installs the
+consumer-side parts on the cPouta machine: `jq`, the Verda CLI, `liqoctl` at
+the shared Liqo version (replacing a stale client such as 1.0.1, which breaks
+against a 1.2.0 server with a confusing error), Liqo on the consumer cluster
+with auto-detected CIDRs, and the offload admission policy that lets a GPU pod
+wait for a provider that does not exist yet. It is idempotent and can be re-run
+at any time:
 
 ```
 ./consumer-setup.sh            # install or repair
@@ -66,69 +92,31 @@ pod and service CIDRs. It is idempotent and can be re-run at any time:
 ./consumer-setup.sh --force    # reinstall even when the version matches
 ```
 
-> **Version source:** [tools/liqo-version.conf](../tools/liqo-version.conf) is
-> the single place that sets the Liqo release for both ends. The consumer
-> `liqoctl` client and consumer Liqo server, and the provider Liqo server all
-> install that version. Change it there and re-run the consumer and provider
-> setup; do not edit versions in individual scripts. `multicloud-setup.sh`
-> re-runs the provider's version check/repair and verifies the provider Liqo
-> server after fetching its kubeconfig, so a stale provider is upgraded rather
-> than silently reused.
+`multicloud-setup.sh` never installs local tools: if this installation is
+missing or out of date it stops with instructions before creating a billable
+VM. `configure.sh` runs it as its first question.
 
-The local consumer installation is the **first** question in
-`tools/configure.sh`; answering yes runs it immediately, before the rest of
-the wizard. You can also run it once by hand before `multicloud-setup.sh`.
-After it (or when it is skipped), the wizard stops if the Verda CLI is missing
-so the local installation can be completed first. The second question offers
-to configure Verda API credentials with `verda auth login`; answering no keeps
-the current credentials and continues. `multicloud-setup.sh` no longer installs
-consumer tools: if the local installation is missing or out of date it stops
-with instructions before creating a billable provider VM.
+## configure.sh
 
-### Provisioning the VM automatically
+[`../tools/configure.sh`](../tools/configure.sh) asks the organizer-facing
+questions (consumer installation, Verda API credentials, provider kind,
+billing, automatic activation, idle teardown, `MAX_PROVIDERS`) and writes every
+answer plus all developer-facing defaults to `tools/multicloud.conf`. Re-running
+is safe; the file is regenerated.
 
-- Needs Verda Cloud API credentials: create them once in the Verda console
-  (**Credentials > Cloud API credentials**), then either run `verda auth login`
-  or export `VERDA_CLIENT_ID` / `VERDA_CLIENT_SECRET`. The Verda CLI is installed
-  by `tools/consumer-setup.sh` (to `~/.local/bin`) if missing.
-- Defaults: cheapest on-demand instance type with at least 4 vCPU / 16 GB, in
-  the first location that has the type in stock, with a 50 GB OS volume
-  running Ubuntu 24.04 + the newest CUDA version available for the type with
-  `--gpu` (the plain image, not the Docker variant), or plain Ubuntu 24.04
-  without CUDA otherwise (no Jupyter/PyTorch extras), matching
-  [verda-instance-setup.md](./verda-instance-setup.md).
-- Want a different VM? All flags are listed in `./multicloud-setup.sh --help`.
-  The values to pass come from three `verda` CLI commands (installed by
-  `consumer-setup.sh`):
+- `--advanced` also walks the developer-facing settings.
+- `--non-interactive` writes defaults/previous values without asking.
+- `--file PATH` writes to a different config file.
 
-  | Flag              | Find valid values with |
-  |-------------------|------------------------|
-  | `--instance-type` | `verda instance-types` (add `--gpu` for GPU types) |
-  | `--location`      | `verda availability` (add `--spot` when using `--spot`) |
-  | `--os`            | `verda images --type TYPE` |
+Verda API credentials are never written to the config: they live via
+`verda auth login` or `VERDA_CLIENT_ID`/`VERDA_CLIENT_SECRET`. The config file
+is gitignored (it is per instance).
 
-  Example: `./multicloud-setup.sh --instance-type CPU.4V.16G --location FIN-01`
+## Teardown
 
-  Spot and on-demand have **separate stock lists**, and a type can be in stock
-  in only one of them at a time (e.g. the cheap GPU type `1V100.4V` currently
-  shows up in `verda availability --spot` but not in the on-demand list). Check
-  with the variant matching the `--spot` flag you pass to the script.
-
-  Example: `./multicloud-setup.sh --instance-type 1V100.4V --spot --gpu`
-  (cheapest GPU provider; spot instances can be evicted by Verda)
-
-  The script prints the values it picks when it provisions, so the easiest
-  start is to run it once and adjust from there. Defaults (instance type,
-  location, image, key, timeouts) live in `tools/multicloud.conf`.
-- Provisioning is fully non-interactive. This is done using the [verda cli tool](https://docs.verda.com/cli/).
-- The consumer's SSH public key is registered on Verda automatically. `tools/configure.sh` offers to generate an ed25519 keypair (no passphrase, so unattended activation works) when none exists; an existing key is reused. To create one manually: `ssh-keygen -t ed25519`.
-- The instance is reused when you re-run the script (looked up by its hostname,
-  `cluster-b` by default). Billing starts when the instance is created.
-
-### Teardown / disconnect
-
-- `tools/liqo-cleanup.sh` unpeers and removes the Liqo state, but **does not** delete the VM.
-- `tools/liqo-cleanup.sh --delete-vm` also **deletes** the Verda VM and its
-  volumes - the only way to stop Verda billing.
-- `tools/liqo-cleanup.sh --shutdown-vm` just powers the VM off (it keeps
-  billing!).
+| Command | Effect |
+| ------- | ------ |
+| `./liqo-cleanup.sh` | unpeer and remove the Liqo state; the VM keeps running and billing |
+| `./liqo-cleanup.sh --shutdown-vm` | also power the VM off (it keeps billing!) |
+| `./liqo-cleanup.sh --delete-vm` | also delete the VM and its volumes - the only way to stop Verda billing |
+| `./mcctl.sh teardown delete-vm` | the same teardown through the manager, without ending the session |

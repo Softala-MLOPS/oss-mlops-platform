@@ -2,6 +2,14 @@
 
 This is a guide for connecting a k8s cluster (CSC cPouta) running the OSS-MLOps Platform to an external k3s cluster (Verda), then offloading ML workloads from the platform's development pipeline to the external cluster. This guide serves as a proof of concept for offloading workloads from the platform to a cluster on a different cloud provider.
 
+It is the manual reference: the automated equivalent is
+[multicloud.md](./multicloud.md), and the setup scripts are documented in
+[easy-setup-info.md](./easy-setup-info.md).
+
+Related:  
+[provider-manager.md](./provider-manager.md) (automated provider lifecycle)  
+[verda-instance-setup.md](./verda-instance-setup.md) (provider VM in the web console)
+
 ## Contents
 
 1. [Architecture overview](#1-architecture-overview)
@@ -10,7 +18,6 @@ This is a guide for connecting a k8s cluster (CSC cPouta) running the OSS-MLOps 
 4. [Install Liqo on both clusters](#4-install-liqo-on-both-clusters)
 5. [Connect the clusters](#5-connect-the-clusters)
 6. [Offload workloads to cluster-b](#6-offload-workloads-to-cluster-b)
-7. [Appendix: Image sharing on MyCSC](#7-appendix-image-sharing-on-mycsc)
 
 ## 1. Architecture overview
 
@@ -75,7 +82,7 @@ These are all the technologies added for multi-cloud support:
 
 No additional cluster setup. Only requirement: the OSS-MLOPS Platform repository is cloned and installed (see [Prerequisites](#2-prerequisites)).
 
-The local consumer installation (jq and the Verda CLI, plus liqoctl + Liqo in sections 4.1 and 4.2 below) is automated by [tools/consumer-setup.sh](tools/consumer-setup.sh). Run it before `multicloud-setup.sh`, or answer yes to the first question in `tools/configure.sh`, which runs it immediately before asking the remaining configuration questions. The same wizard then offers to configure Verda API credentials with `verda auth login` and verifies them with `verda status`.
+The local consumer installation (jq and the Verda CLI, plus liqoctl + Liqo in sections 4.1 and 4.2 below) is automated by [`../tools/consumer-setup.sh`](../tools/consumer-setup.sh). Run it before `multicloud-setup.sh`, or answer yes to the first question in `tools/configure.sh`, which runs it immediately before asking the remaining configuration questions. The same wizard then offers to configure Verda API credentials with `verda auth login` and verifies them with `verda status`.
 
 ### 3.2 Provider cluster (Verda VM)
 
@@ -83,35 +90,28 @@ The local consumer installation (jq and the Verda CLI, plus liqoctl + Liqo in se
 
 You may have already run the setup script if you followed the [Verda Instance Setup Guide](./verda-instance-setup.md), in which case **skip to section 4**.
 
-Run the startup script as a Verda startup script, or manually after logging in via SSH:
+Run the bootstrap from a clone of this repository after logging in via SSH:
 
 ```bash
-bash cluster-setup-verda.sh
+git clone https://github.com/Softala-MLOPS/WT26H2-Multi-Cloud-Support.git
+bash WT26H2-Multi-Cloud-Support/tools/cluster-setup-verda.sh
 ```
 
-See [tools/cluster-setup-verda.sh](tools/cluster-setup-verda.sh) for the full script.
+If you paste it into a Verda startup script instead, add
+[`../tools/liqo-version.conf`](../tools/liqo-version.conf) next to it: the
+bootstrap refuses to run without the Liqo version file (or an explicit
+`LIQO_VERSION` override), so both ends install the same release. For GPU
+support, prefix the command with `ENABLE_NVIDIA_TOOLKIT=true`.
+
+See [`../tools/cluster-setup-verda.sh`](../tools/cluster-setup-verda.sh) for the full script.
 
 #### Option B: Manual setup
 
+The provider runs only k3s + Liqo; the OSS-MLOps Platform stays on the
+consumer.
+
 ```bash
 apt update
-```
-
-Install Python and pip (required by OSS-MLOPS Platform):
-
-```bash
-apt install -y python3 python3-pip
-python3 --version
-pip3 --version
-```
-
-Install kustomize and verify:
-
-```bash
-curl -s "https://raw.githubusercontent.com/kubernetes-sigs/kustomize/master/hack/install_kustomize.sh" | bash -s -- 5.2.1
-chmod +x ./kustomize
-mv ./kustomize /usr/local/bin/kustomize
-kustomize version
 ```
 
 Install k3s:
@@ -129,13 +129,17 @@ mkdir -p /root/.kube
 sudo cat /etc/rancher/k3s/k3s.yaml > /root/.kube/config
 ```
 
+The automated bootstrap additionally installs the base packages, the NVIDIA
+toolkit (GPU providers) and Liqo itself; a manual provider continues with
+sections 4.1 and 4.3.
+
 ## 4. Install Liqo on both clusters
 
 > **Note:** The Verda setup script may already install some of these tools, but verify that they're installed on **both** machines before skipping any sections.
 
 ### 4.1 Install liqoctl (on both VMs)
 
-> **Consumer (cPouta):** run [tools/consumer-setup.sh](tools/consumer-setup.sh) instead. It installs `liqoctl` at the shared Liqo version from [tools/liqo-version.conf](liqo-version.conf) and forces a stale client (for example 1.0.1 against a 1.2.0 server) to be replaced, then installs Liqo (section 4.2) at the same version. The manual commands below remain the provider-side reference, using v1.2.0 as an example.
+> **Consumer (cPouta):** run [`../tools/consumer-setup.sh`](../tools/consumer-setup.sh) instead. It installs `liqoctl` at the shared Liqo version from [`../tools/liqo-version.conf`](../tools/liqo-version.conf) and forces a stale client (for example 1.0.1 against a 1.2.0 server) to be replaced, then installs Liqo (section 4.2) at the same version. The manual commands below remain the provider-side reference, using v1.2.0 as an example.
 
 ```bash
 LIQO_VERSION="v1.2.0"   # example; use the value from tools/liqo-version.conf
@@ -165,6 +169,9 @@ the **current kubeconfig** (the local/consumer cluster, or the provider when
 do not treat that line as the provider version unless you pointed it there.
 
 ### 4.2 Install Liqo (OSS-MLOps Platform)
+
+> `consumer-setup.sh` auto-detects both CIDRs and installs Liqo for you; the
+> commands below are the manual equivalent.
 
 Get the platform-specific CIDRs
 
@@ -297,6 +304,13 @@ This:
 * Removes the Liqo protective taint
 * Enables automatic remote scheduling
 
+> **GPU workloads:** Liqo injects the virtual-node toleration at admission
+> time, so a GPU pod created before a provider is peered would stay `Pending`
+> forever. [`../tools/consumer-setup.sh`](../tools/consumer-setup.sh) installs
+> [`../tools/offload-admission-policy.yaml`](../tools/offload-admission-policy.yaml),
+> which adds it up front; verify with
+> `kubectl get mutatingadmissionpolicy offload-gpu-pods`.
+
 ### 6.2 Enable cross-cluster service discovery
 
 The demo pipeline reaches MLflow and MinIO through internal DNS names (`mlflow.mlflow.svc.cluster.local`, `mlflow-minio-service.mlflow.svc.cluster.local`). These services run in the `mlflow` namespace on cPouta and aren't visible from cluster-b by default.
@@ -366,20 +380,6 @@ kubectl get pods --all-namespaces -o wide
 ```
 
 > **Note:** If the pipeline is run multiple times, it may fail at the **deploy-model** step due to a stale ISVC (InferenceService). If this happens, run `kubectl -n kserve-inference delete isvc wine-quality`, then re-trigger the pipeline.
-
-## 7. Appendix: Image sharing on MyCSC
-
-### 7.1 Share images between cPouta projects
-
-Image sharing between projects is currently not supported through the cPouta web interface. Use the OpenStack CLI with the OpenStack RC file found in the project's API Access. Using a Python virtual environment is recommended. Refer to cPouta's documentation on [Installing the OpenStack CLI](https://docs.csc.fi/cloud/pouta/install-client/) and [Sharing images between Pouta projects](https://docs.csc.fi/cloud/pouta/adding-images/#sharing-images-between-pouta-projects).
-
-### 7.2 Download an image to a cPouta project
-
-To avoid starting from scratch, you can use the current `mlops-pouta` image from the team's shared files **WT 25H2 - MULTI-CLOUD SUPPORT**:
-
-**Project > Compute > Images > Create Image**
-
-> **Note:** The OpenStack CLI does not give any responses for invalid logins or most commands
 
 ## Authors
 

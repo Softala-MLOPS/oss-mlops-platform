@@ -1,9 +1,10 @@
 # Verda Instance Setup Guide
 
-> **Shortcut:** [multicloud-setup.sh](../tools/multicloud-setup.sh) can create this
-> instance for you through the Verda API (SSH key included) - see
-> [easy-setup-info.md](./easy-setup-info.md). The manual web-console flow
-> below is kept for reference.
+Creating the provider VM in the Verda web console. The automated equivalent is
+[multicloud.md](./multicloud.md): `./mcctl.sh start` provisions the VM
+through the Verda API, and the flags it passes are listed in
+[easy-setup-info.md](./easy-setup-info.md). The manual flow below is kept for
+reference.
 
 1. Go to **Cloud Project > Instances > Create Instance**
 
@@ -23,9 +24,16 @@
 
    Add your SSH public key and a descriptive name. Adding SSH keys can also be done from the menu on the left, under **Project Management > Credentials**.
 
-5. Add the latest working version of [cluster-setup-verda.sh](../tools/cluster-setup-verda.sh) as a startup script.
+5. Add the provider bootstrap as a startup script.
 
-   If you forget to add the script during instance creation, you can also clone the repo and run the script manually once you've deployed the instance and logged in with SSH. The script has a special flag that needs to be enabled if you need GPU support. Inspect the script's comments for details.
+   [`../tools/cluster-setup-verda.sh`](../tools/cluster-setup-verda.sh) needs
+   [`../tools/liqo-version.conf`](../tools/liqo-version.conf) next to it (both
+   ends must install the same Liqo release), or an explicit `LIQO_VERSION`
+   override in the script. For GPU support, also set
+   `ENABLE_NVIDIA_TOOLKIT=true`.
+
+   If you forget to add the script during instance creation, clone the repo and
+   run it manually after logging in with SSH: `bash tools/cluster-setup-verda.sh`.
 
 6. **Deploy now**
 

@@ -1,10 +1,11 @@
 # Provider Manager (`multicloud-manager.sh` + `mcctl.sh`)
 
-Related:
-[multicloud-setup.sh](../tools/multicloud-setup.sh) (activation does the provisioning/peering)
-[consumer-setup.sh](../tools/consumer-setup.sh) (local consumer install required before activation)
-[liqo-cleanup.sh](../tools/liqo-cleanup.sh) (teardown does the unpeering/deleting)
-[easy-setup-info.md](./easy-setup-info.md)
+Related:  
+[multicloud.md](./multicloud.md) (main guide and setup walkthrough)  
+[multicloud-setup.sh](../tools/multicloud-setup.sh) (activation does the provisioning/peering)  
+[consumer-setup.sh](../tools/consumer-setup.sh) (local consumer install required before activation)  
+[liqo-cleanup.sh](../tools/liqo-cleanup.sh) (teardown does the unpeering/deleting)  
+[easy-setup-info.md](./easy-setup-info.md) (script flags and defaults)
 
 ## Goal
 
@@ -15,9 +16,9 @@ automatically, with every consequential decision taken from
 `tools/multicloud.conf` - participants only submit jobs; what may be created,
 how much may exist and when things are torn down are organizer settings.
 
-The manager does not reinstate VMware management logic: activation is literally
-"run `multicloud-setup.sh`" (idempotent: reuses the VM by hostname, starts it
-if powered off, peers and re-offloads) and teardown is "run
+The manager does not reimplement provisioning or teardown: activation is
+literally "run `multicloud-setup.sh`" (idempotent: reuses the VM by hostname,
+starts it if powered off, peers and re-offloads) and teardown is "run
 `liqo-cleanup.sh <action>`". The manager adds state, triggers and guards on top.
 
 ## Lifecycle
@@ -59,6 +60,13 @@ not fire). This is a per-pod signal today; a future per-job/pipeline detector
 replaces only the `unschedulable_pods` function in the manager - the ledger,
 timings and state machine are source-agnostic.
 
+Pods created while no provider is peered lack Liqo's virtual-node toleration
+(it is injected at admission time), so they can never schedule onto the
+provider that their own `Pending` state triggers. `consumer-setup.sh` installs
+[`../tools/offload-admission-policy.yaml`](../tools/offload-admission-policy.yaml),
+which adds the toleration (and the `nvidia` runtime class) to GPU pods up
+front; without it, recreate the workload once the provider is up.
+
 ### Anti-loop bookkeeping (the ledger)
 
 Every demand that triggers an activation is recorded in `state.json`
@@ -67,17 +75,17 @@ Every demand that triggers an activation is recorded in `state.json`
 **suppressed** - the configured provider type demonstrably cannot serve it,
 so it stops counting as demand. This is what prevents the classic
 create/delete ping-pong caused by a too-large request (e.g. a pod asking for
-more GPUs than any configured VM has). `mcctl demand clear` removes
+more GPUs than any configured VM has). `mcctl.sh demand clear` removes
 suppressed entries, which lets them count as demand again. Suppressed pods do
 NOT keep a VM from being torn down when idle - otherwise an unsatisfiable
 request would keep an idle VM billed forever.
 
 ### Cooldown: right after deletion, a small delay
 
-After ANY teardown (automatic idle teardown or manual `mcctl teardown`),
+After ANY teardown (automatic idle teardown or manual `mcctl.sh teardown`),
 auto-activation is paused for `TEARDOWN_COOLDOWN_SEC` (seconds, so the delay
 after a manual delete can be tuned small without losing loop protection,
-which comes from the ledger, not the cooldown). Manual `mcctl demand` bypasses
+which comes from the ledger, not the cooldown). Manual `mcctl.sh demand` bypasses
 cooldowns and `AUTO_CREATE`, never `MAX_PROVIDERS`.
 
 ### Busy VMs are never torn down
@@ -118,30 +126,32 @@ jobs.
 
 `MONITOR_ENABLED=false` changes exactly one thing: the automatic idle teardown
 never fires. The manager still tracks the lifecycle and shows billing
-warnings in `mcctl status` (idle time, dormant VM), everything else including
-manual verbs and the guaranteed end state at `mcctl stop` (`END_ACTION`)
+warnings in `mcctl.sh status` (idle time, dormant VM), everything else including
+manual verbs and the guaranteed end state at `mcctl.sh stop` (`END_ACTION`)
 keeps working. The standalone `tools/monitor-verda-activity.sh` remains
 available unchanged for setups without the manager.
 
 ## Usage
 
+Run from `tools/`:
+
 ```bash
 # one-time configuration (asked: AUTO_CREATE, monitor, MAX_PROVIDERS, ...)
-tools/configure.sh                 # writes tools/multicloud.conf
+./configure.sh                     # writes tools/multicloud.conf
 
-mcctl start                        # spawn the manager (verifies prerequisites)
-mcctl status                       # state, ledger, cooldowns, billing warnings
-mcctl demand                       # manual activation (always allowed)
-mcctl demand clear                 # reset suppressed demand
-mcctl problem clear                # clear a recorded activation problem (stopped or running)
-mcctl teardown delete-vm           # unpeer + delete now (power-off | unpeer)
-mcctl log 100                      # tail the manager log (-f to follow)
-mcctl stop                         # final teardown per END_ACTION / flag followed by exit
-mcctl stop --delete-vm             # e.g. delete-vm | power-off | unpeer | nothing
+./mcctl.sh start                   # spawn the manager (verifies prerequisites)
+./mcctl.sh status                  # state, ledger, cooldowns, billing warnings
+./mcctl.sh demand                  # manual activation (always allowed)
+./mcctl.sh demand clear            # reset suppressed demand
+./mcctl.sh problem clear           # clear a recorded activation problem (stopped or running)
+./mcctl.sh teardown delete-vm      # unpeer + delete now (power-off | unpeer)
+./mcctl.sh log 100                 # tail the manager log (-f to follow)
+./mcctl.sh stop                    # final teardown per END_ACTION / flag followed by exit
+./mcctl.sh stop --delete-vm        # e.g. delete-vm | power-off | unpeer | nothing
 ```
 
 `start` is one-shot and non-interactive; participants never touch it. When
-`END_ACTION=ask` (default), `mcctl stop` without flags asks which final VM
+`END_ACTION=ask` (default), `mcctl.sh stop` without flags asks which final VM
 action to take (recommended: delete-vm, the only action that stops Verda
 billing).
 
@@ -155,7 +165,7 @@ instead of leaving the demand pending silently:
 - Every failed activation attempt is counted and the *reason is extracted
   from the setup script's own output log* into the state file
   (`last_activation_error`, `last_error_at`, `activation_failures`).
-- `mcctl status` shows a prominent `problem:` section while the recorded
+- `mcctl.sh status` shows a prominent `problem:` section while the recorded
   failure is still relevant, e.g.:
 
   ```
@@ -164,7 +174,7 @@ instead of leaving the demand pending silently:
                 full setup output: cat ~/.local/state/mlops-multicloud/activation-20261110-....log
   ```
 
-- `mcctl log` contains the full daemon log, including the same failure
+- `mcctl.sh log` contains the full daemon log, including the same failure
   reasons; the per-attempt output of the setup script is in
   `$STATE_DIR/activation-<timestamp>.log`.
 
@@ -172,13 +182,13 @@ The problem is not sticky:
 
 - It clears automatically as soon as reconciliation sees the provider peered
   and ready (the activation clearly works now) or a new activation succeeds.
-  `mcctl status` does not show the problem section for a `READY`/`BUSY`
+  `mcctl.sh status` does not show the problem section for a `READY`/`BUSY`
   provider even if an old state file still carries the fields.
-- It also clears on a deliberate `mcctl stop`, since that ends the session;
+- It also clears on a deliberate `mcctl.sh stop`, since that ends the session;
   the reason stays in the manager history/log.
-- To clear it by hand after fixing the cause, run `mcctl problem clear`. While
+- To clear it by hand after fixing the cause, run `mcctl.sh problem clear`. While
   the manager is running this goes through the command spool; when it is
-  stopped, `mcctl` updates `state.json` atomically itself.
+  stopped, `mcctl.sh` updates `state.json` atomically itself.
 
 Where the different failures come from:
 
@@ -189,7 +199,7 @@ Where the different failures come from:
 | `no SSH public key found` in `reason:` | no usable keypair on the consumer machine. Re-run `tools/configure.sh` and accept the key generation offer, or create one with `ssh-keygen -t ed25519`; the public key is registered on Verda automatically. |
 | `activation log missing or never written` | the setup script died before producing output - run `tools/multicloud-setup.sh` by hand and check `manager.log`. |
 
-Manual `mcctl demand` is an explicit activation request, not a demand *hint*:
+Manual `mcctl.sh demand` is an explicit activation request, not a demand *hint*:
 it starts an activation on the next tick even when no unschedulable pod is
 detectable (the manager's detector only sees Pending pods with the
 `Unschedulable` condition in the `OFFLOAD_NAMESPACES` namespaces - workloads
@@ -197,14 +207,14 @@ that queue elsewhere, or that have not created their pods yet, are invisible
 to it). It bypasses the demand-grace period, stabilization and the cooldown
 (but never `MAX_PROVIDERS`), so you can force a retry at any time. If the
 demand cannot be served at all, the ledger suppresses it after
-`STABILIZE_SEC` (`mcctl demand clear` resets).
+`STABILIZE_SEC` (`mcctl.sh demand clear` resets).
 
-`mcctl status` shows the manager's demand ledger (`demand:` line and the
+`mcctl.sh status` shows the manager's demand ledger (`demand:` line and the
 entries below it). That is the same view the manager acted on at its last
 tick; there is no separate live pod scan. If it shows no waiting pods while
 you know jobs are waiting, the jobs are either outside
 `OFFLOAD_NAMESPACES` or not yet in a Pending/Unschedulable state - use
-`mcctl demand` to activate anyway.
+`mcctl.sh demand` to activate anyway.
 
 ## Configuration
 
@@ -219,7 +229,7 @@ Advanced wizard (`--advanced`) / config file:
 | `STABILIZE_SEC` | 120 | post-activation window before suppressed-unservable check |
 | `TEARDOWN_COOLDOWN_SEC` | 30 | auto-activation pause after any teardown |
 | `TICK_INTERVAL_SEC` | 30 | manager reconciliation loop poll |
-| `END_ACTION` | ask | final VM action for `mcctl stop` |
+| `END_ACTION` | ask | final VM action for `mcctl.sh stop` |
 | `STATE_DIR` | `~/.local/state/mlops-multicloud` | created on start; not prompted anywhere (writable by non-root; `XDG_STATE_HOME` is honored) |
 
 All durations are seconds. Environment variables override the config, as
@@ -232,11 +242,11 @@ $STATE_DIR/                (default: ~/.local/state/mlops-multicloud -
                             writable without root; /var/run is not an option
                             on cPouta consumers)
   state.json      lifecycle, vm record, demand ledger, current-session history (chmod 600)
-  spool/*.cmd     one-line commands; written by mcctl, drained by the manager
+  spool/*.cmd     one-line commands; written by mcctl.sh, drained by the manager
   manager.log     daemon log; activation/teardown runs get their own
   manager.lock    flock-held singleton lock (also the "is it running?" probe)
 ```
 
 `state.json` reloads from disk every tick: the manager can be killed at any
-point and a fresh `mcctl start` reconciles reality (Verda listing + virtual
+point and a fresh `mcctl.sh start` reconciles reality (Verda listing + virtual
 node + kubeconfig) into the state machine.

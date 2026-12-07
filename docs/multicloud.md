@@ -93,9 +93,9 @@ To skip the wait for real demand, activate a provider now instead:
 ./mcctl.sh demand
 ```
 
-`mcctl.sh` always defaults to the cheapest VM option available for your configured type to avoid unexpected billing. Specific instance types can be created manually using the `multicloud-setup.sh` tool on it's own. Use `verda availability` to list currently available instances with the Verda CLI tool.
+`mcctl.sh` always defaults to the cheapest VM option available for your configured type to avoid unexpected billing. Specific instance types can be created manually using the `multicloud-setup.sh` tool on its own. Use `verda availability` to list currently available instances with the Verda CLI tool.
 
-The activation and setup takes a few minutes as the provider VM provisions and installs it's required tooling. `status` shows `ACTIVATING` while that happens, then `READY` (or `BUSY` while work is running). Watch it with `./mcctl.sh status` or `./mcctl.sh log -f`.
+The activation and setup takes a few minutes as the provider VM provisions and installs its required tooling. `status` shows `ACTIVATING` while that happens, then `READY` (or `BUSY` while work is running). Watch it with `./mcctl.sh status` or `./mcctl.sh log -f`.
 
 ```bash
 kubectl get nodes   # cluster-b, Ready
@@ -120,15 +120,19 @@ Run the demo based on your configuration:
 ./run-quick-demo.sh --gpu   # similar, but with a GPU training step
 ```
 
-The progress can be monitored using `./mcctl.sh status`, checking the Kubeflow UI, and with `kubectl get pods -A -o wide`.
+Progress can be monitored using `./mcctl.sh status`, by checking the Kubeflow UI, and with `kubectl get pods -A -o wide`.
 
-## Step 6: Stop
+Expected output from `./run-quick-demo.sh --gpu` after a successful run:
+
+![Quick demo output: the placement report shows the GPU train step offloaded to cluster-b and confirmed on the provider](./assets/demo-output.png)
+
+## Step 5: Stop
 
 ```bash
 ./mcctl.sh stop
 ```
 
-Choose `delete-vm` to stop billing. `power-off` and `unpeer-only` leave the VM on the bill. To delete the VM without stopping the session, use 
+Choose `delete-vm` to stop billing. `power-off` and `unpeer-only` leave the VM on the bill. To delete the VM without stopping the session, use
 
 ```bash
 ./mcctl.sh teardown delete-vm
