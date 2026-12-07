@@ -5,14 +5,19 @@ consumer (cPouta) and provider (Verda) clusters, without a git commit and
 without waiting for the GitHub Actions runner and the full demo pipeline
 (which takes 5-15 minutes end to end).
 
+Related:  
+[multicloud.md](./multicloud.md) (main guide and setup walkthrough)  
+[provider-manager.md](./provider-manager.md) (automatic provider activation and teardown)
+
 ## Why
 
-The current way to fully test the setup is to change something in
-`workPouta/notebooks` (or `workPouta/src`), push it, and wait for the
-self-hosted Actions runner to submit the full 6-step demo pipeline
-(`pull_data → preprocess → train → evaluate → deploy_model → inference`).
-Most of that runtime is not peering-related: the Actions round-trip, MLflow /
-MinIO round-trips and the heavy KServe deploy/inference steps.
+The current way to fully test the setup is to change something in the
+OSS-MLOps Platform repo's `workPouta/notebooks` (or `workPouta/src`), push it,
+and wait for the self-hosted Actions runner to submit the full 6-step demo
+pipeline (`pull_data → preprocess → train → evaluate → deploy_model →
+inference`). Most of that runtime is not peering-related: the Actions
+round-trip, MLflow / MinIO round-trips and the heavy KServe deploy/inference
+steps.
 
 The quick demo keeps only what peering testing needs: **3 pods** in the
 offloaded `kubeflow` namespace:
@@ -42,21 +47,21 @@ peered.
   kubectl port-forward svc/ml-pipeline-ui -n kubeflow 8080:80
   ```
 
-- Peered cluster (set up once with [tools/consumer-setup.sh](../tools/consumer-setup.sh) and
-  [tools/multicloud-setup.sh](../tools/multicloud-setup.sh)): the Liqo
-  virtual node (`cluster-b` by default) must show up in
-  `kubectl get nodes`, and the `kubeflow` namespace must be offloaded - the
-  setup script does both.
+- A peered cluster: the Liqo virtual node (`cluster-b` by default) must show
+  up in `kubectl get nodes`, and the `kubeflow` namespace must be offloaded.
+  [multicloud.md](./multicloud.md) sets this up (`./configure.sh`, then
+  `./mcctl.sh start`; `./mcctl.sh demand` activates a provider without
+  waiting for demand).
 
 ## Usage
 
-From the consumer VM:
+From the `tools/` directory on the consumer VM:
 
 ```sh
-./tools/run-quick-demo.sh                # fast variant, no MLflow
-./tools/run-quick-demo.sh --with-mlflow  # train step also logs to MLflow/MinIO
-./tools/run-quick-demo.sh --gpu          # train step trains on the provider GPU
-./tools/run-quick-demo.sh --help         # all options (data URL, run name, ...)
+./run-quick-demo.sh                # fast variant, no MLflow
+./run-quick-demo.sh --with-mlflow  # train step also logs to MLflow/MinIO
+./run-quick-demo.sh --gpu          # train step trains on the provider GPU
+./run-quick-demo.sh --help         # all options (data URL, run name, ...)
 ```
 
 The script:
@@ -121,15 +126,14 @@ chosen on purpose, so the disclaimer would only bury the useful output.
 `--gpu` runs the train step on the provider's GPU instead of the CPU:
 
 ```sh
-./tools/run-quick-demo.sh --gpu
+./run-quick-demo.sh --gpu
 ```
 
-It needs a provider set up with `multicloud-setup.sh --gpu`, and cannot be
-combined with `--with-mlflow`. With the shared configuration
-([tools/configure.sh](../tools/configure.sh)) the same selection is
-`CREATE_KIND=gpu` in `tools/multicloud.conf`, which the setup script maps onto
-`--gpu` (an exported environment variable or a CLI flag still wins over the
-file).
+It needs a provider with a GPU, and cannot be combined with `--with-mlflow`.
+Set `CREATE_KIND=gpu` in `tools/multicloud.conf` (the question in
+[tools/configure.sh](../tools/configure.sh)) and let the manager activate the
+provider, or run `multicloud-setup.sh --gpu` by hand (an exported environment
+variable or a CLI flag still wins over the file).
 
 What changes:
 
@@ -158,7 +162,8 @@ changing `base_image` in
 Troubleshooting:
 
 - Pod stays `Pending` with `FailedReflection ... quota limit not found`: the
-  peering quota has no GPU. Re-run `multicloud-setup.sh --gpu`.
+  peering quota has no GPU. Re-run `multicloud-setup.sh --gpu`, or set
+  `CREATE_KIND=gpu` and let the manager recreate the provider.
 - Pod stays `Pending` with `quota usage exceeded - free 0`: finished pods from
   an earlier run still hold the GPU. `run-quick-demo.sh --gpu` deletes them
   automatically; by hand: `kubectl delete pod -n kubeflow <name>`.
@@ -180,16 +185,3 @@ Troubleshooting:
 - [`tools/run-quick-demo.sh`](../tools/run-quick-demo.sh)
   (entry point: preflight, submit, wait, placement report)
 
-## Future work: choosing which steps offload
-
-Today the offloading of pipeline pods is fully up to Liqo's scheduling of the
-offloaded namespace (default pod offloading strategy: everything may go
-wherever capacity is). The idea for the next iteration is per-step control:
-keep some steps on the consumer and let others run on the provider.
-
-Each pipeline step is its own pod and each virtual node is labeled
-(`liqo.io/type: virtual-node`, cluster-id `cluster-b`), so the planned hook is
-per-step **node affinity**: pin a chosen step away from (or onto) the virtual
-node. The steps are individually addressable in the
-`pipelines/quick_demo` workflow pods, which makes the quick pipeline the
-testbed for that feature once it exists.
