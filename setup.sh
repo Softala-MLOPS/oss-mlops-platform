@@ -37,8 +37,8 @@ echo Run tests after installation set to: "$RUN_TESTS"
 DEFAULT_DEPLOYMENT_OPTION="kubeflow-monitoring"
 echo
 echo "Please choose the deployment option:"
-echo "[1] Kubeflow (all components)"
-echo "[2] Kubeflow (without monitoring)"
+echo "[1] Kubeflow (all components) (Kubeflow-ui/central-dashboard broken)"
+echo "[2] Kubeflow (without monitoring) (Kubeflow-ui/central-dashboard broken)"
 echo "[3] Standalone KFP"
 echo "[4] Standalone KFP (without monitoring)"
 echo "[5] Standalone KFP and Kserve"
@@ -123,7 +123,7 @@ DISK_SPACE_GB=$(($DISK_SPACE / 1024 / 1024))
 
 # TODO: Set required depending on the deployment, ray, etc.
 
-if [[ DISK_SPACE < $RECOMMENDED_DISK_SPACE ]]; then
+if [[ $DISK_SPACE -lt $RECOMMENDED_DISK_SPACE ]]; then
     echo "WARNING: Not enough disk space detected!"
     echo "The recommended is > ${RECOMMENDED_DISK_SPACE_GB} GB of disk space. You have ${DISK_SPACE_GB} GB."
     while true; do
@@ -214,39 +214,122 @@ if [ "$INSTALL_LOCAL_REGISTRY" = true ]; then
   /bin/bash "$SCRIPT_DIR/scripts/install_local_registry.sh"
 fi
 
+# KUBEFLOW BUILD HELPERS
+# Builds the kustomize output, clears the Cg== caBundle placeholders,
+# and splits CRDs (one file each) from everything else.
+prepare_kubeflow_build() {
+  local build_dir="$PLATFORM_DIR/kubeflow-build"
+  local all_file="$build_dir/all.yaml"
+  local crd_dir="$build_dir/crds"
+  local rest_file="$build_dir/resources.yaml"
+
+  rm -rf "$build_dir"
+  mkdir -p "$crd_dir"
+
+  echo "Building manifests..."
+  kustomize build "$DEPLOYMENT_ROOT" > "$all_file"
+  echo "Manifests built successfully."
+
+  echo "Clearing empty caBundle placeholders..."
+  sed -E 's/caBundle:[[:space:]]*"?Cg=="?/caBundle: ""/g' "$all_file" > "$all_file.tmp"
+  mv "$all_file.tmp" "$all_file"
+
+  echo "Splitting CRDs from other resources..."
+  : > "$rest_file"
+  awk -v crd_dir="$crd_dir" -v rest="$rest_file" '
+    function flush(   f) {
+      if (doc == "") return
+      if (is_crd) {
+        n_crd++
+        f = sprintf("%s/crd_%03d.yaml", crd_dir, n_crd)
+        printf "%s", doc > f
+        close(f)
+      } else {
+        printf "%s", doc > rest
+      }
+      doc = ""
+      is_crd = 0
+    }
+    /^---[ \t]*$/ { flush(); doc = $0 "\n"; next }
+    /^kind:[ \t]*CustomResourceDefinition[ \t\r]*$/ { is_crd = 1 }
+    { doc = doc $0 "\n" }
+    END { flush() }
+  ' "$all_file"
+
+  echo "CRDs found: $(ls "$crd_dir" | wc -l | tr -d ' ')"
+}
+# Polls the CRD's Established condition by name until it is True.
+wait_for_crd_established() {
+  local crd_file="$1"
+  local name status attempt
+
+  name=$(awk '/^metadata:/{m=1; next} m && /^  name:/{print $2; exit}' "$crd_file" | tr -d "\"'")
+  if [ -z "$name" ]; then
+    echo "ERROR: could not read CRD name from $crd_file" >&2
+    return 1
+  fi
+
+  for attempt in $(seq 1 60); do
+    status=$(kubectl get crd "$name" -o jsonpath='{.status.conditions[?(@.type=="Established")].status}' 2>/dev/null || true)
+    if [ "$status" = "True" ]; then
+      echo "CRD $name established."
+      return 0
+    fi
+    sleep 2
+  done
+
+  echo "ERROR: CRD $name was not established after 120 seconds." >&2
+  return 1
+}
+
+# Applies CRDs one at a time with create (falling back to replace) so no
+# last-applied-configuration annotation is written, then applies everything else.
+apply_kubeflow_build() {
+  local build_dir="$PLATFORM_DIR/kubeflow-build"
+  local rest_file="$build_dir/resources.yaml"
+  local crd
+
+  echo "Applying CRDs..."
+  for crd in "$build_dir"/crds/*.yaml; do
+    if ! kubectl create -f "$crd" 2>/dev/null; then
+      kubectl replace -f "$crd"
+    fi
+    wait_for_crd_established "$crd"
+  done
+  echo "CRDs successfully applied."
+
+  echo "Applying resources..."
+  while true; do
+    if kubectl apply -f "$rest_file"; then
+        echo "Resources successfully applied."
+        break
+    else
+        echo
+        echo "Retrying to apply resources."
+        echo "Be patient, this might take a while... (Errors are expected until all resources are available!)"
+        echo
+        echo "Help:"
+        echo "  If the errors persists, please check the pods status with: kubectl get pods --all-namespaces"
+        echo "  All pods should be either in Running state, or ContainerCreating if they are still starting up."
+        echo "  Check specific pod errors with: kubectl describe pod -n [NAMESPACE] [POD_NAME]"
+        echo "  For further help, see the Troubleshooting section in setup.md"
+        echo
+
+        sleep 10
+    fi
+  done
+}
+
 # DEPLOY STACK
 kubectl config use-context kind-$CLUSTER_NAME
 
-# Build the kustomization and store the output in the temporary file
-tmp_file=$(mktemp)
 DEPLOYMENT_ROOT="$SCRIPT_DIR/deployment/envs/$DEPLOYMENT_OPTION"
 echo "Deployment root set to: $DEPLOYMENT_ROOT"
 echo
-echo "Building manifests..."
-kustomize build $DEPLOYMENT_ROOT > "$tmp_file"
-echo "Manifests built successfully."
-echo
-echo "Applying resources..."
-while true; do
-  if kubectl apply -f "$tmp_file"; then
-      echo "Resources successfully applied."
-      rm "$tmp_file"
-      break
-  else
-      echo
-      echo "Retrying to apply resources."
-      echo "Be patient, this might take a while... (Errors are expected until all resources are available!)"
-      echo
-      echo "Help:"
-      echo "  If the errors persists, please check the pods status with: kubectl get pods --all-namespaces"
-      echo "  All pods should be either in Running state, or ContainerCreating if they are still starting up."
-      echo "  Check specific pod errors with: kubectl describe pod -n [NAMESPACE] [POD_NAME]"
-      echo "  For further help, see the Troubleshooting section in setup.md"
-      echo
 
-      sleep 10
-  fi
-done
+prepare_kubeflow_build
+echo
+apply_kubeflow_build
 
 # DEPLOY RAY
 if [ "$INSTALL_RAY" = true ]; then
@@ -272,3 +355,4 @@ if [ "$RUN_TESTS" = "true" ]; then
 fi
 
 exit 0
+

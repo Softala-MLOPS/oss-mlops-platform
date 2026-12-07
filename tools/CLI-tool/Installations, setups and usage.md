@@ -255,10 +255,10 @@
       sudo mv ./kubectl /usr/local/bin/
       ```
 
-  - **Install Kind and kustomize (as of Feb 2025 the platform setup fails with this for Linux and a manual install is recommended):**
+  - **Install Kind and kustomize:**
    
       ```bash
-      curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.14.0/kind-linux-amd64
+      curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.33.0/kind-linux-amd64
       chmod +x ./kind
       sudo mv ./kind /usr/local/bin/kind
       ```
