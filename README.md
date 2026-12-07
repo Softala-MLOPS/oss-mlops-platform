@@ -26,7 +26,8 @@ Welcome to the OSS MLOps Platform, a comprehensive suite designed to streamline 
     - [`Components/`](tools/CLI-tool/Components): The ML pipeline Python files for the tool to place into ML project repositories
     - [`files/`](tools/CLI-tool/files): File structures for the tool to place into ML project repositories
     - [`Installations, setups and usage.md`](tools/CLI-tool/Installations,%20setups%20and%20usage.md): A comprehensive guide on setting up the platform and ML project repositories that can use the platform
-
+  - [`tools/multicloud/`](tools/multicloud): An add-on feature for increasing compute capacity by connecting another Kubernetes cluster to the main platform using an external cloud provider.
+    - [`multicloud.md`](tools/multicloud/docs/multicloud.md): An overview, setup and usage guide.
 
 - **Testing Suite**
   - [`tests/`](tests): A suite of tests designed to ensure the platform's integrity post-deployment.
