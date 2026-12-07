@@ -27,8 +27,15 @@ if ! [[ $(which helm) ]]; then
 
   # Set download URL based on OS and architecture
   if [ "$OS" = "Linux" ]; then
-    URL="https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
-    TAR_FOLDER="linux-amd64"
+    if [ "$ARCH" = "x86_64" ]; then
+      TAR_FOLDER="linux-amd64"
+    elif [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
+      TAR_FOLDER="linux-arm64"
+    else
+      echo "Unsupported architecture: $ARCH"
+      exit 1
+    fi
+    URL="https://get.helm.sh/helm-${HELM_VERSION}-${TAR_FOLDER}.tar.gz"
   elif [ "$OS" = "Darwin" ]; then
     if [ "$ARCH" = "x86_64" ]; then
       URL="https://get.helm.sh/helm-${HELM_VERSION}-darwin-amd64.tar.gz"
