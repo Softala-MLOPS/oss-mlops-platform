@@ -12,9 +12,28 @@ from pipelines.pipeline_arg.pipeline_arg import arguments
 def submit_pipeline():
     client = kfp.Client(host=get_kfp_endpoint())
 
-    experiment_name = "demo-experiment"
-    run_name = "demo-run-through-github-actions-on-OSS-MLOps-platform-in-development-environment"
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        ci_platform = "github-actions"
+    elif os.environ.get("CI") == "true":
+        ci_platform = "gitlab-ci"
+    else:
+        ci_platform = "local"
 
+    # Branch name: GitLab uses CI_COMMIT_BRANCH, GitHub uses GITHUB_REF_NAME
+    branch = (
+        os.environ.get("CI_COMMIT_BRANCH")       # GitLab
+        or os.environ.get("GITHUB_REF_NAME")      # GitHub
+        or "unknown-branch"
+    )
+
+    # Define your experiment and run name
+    experiment_name = "demo-experiment"
+    run_name = f"demo-run-through-{ci_platform}-on-OSS-MLOps-platform-in-{branch}-environment"
+    print(f"Experiment Name: {experiment_name}")
+    print(f"Run Name: {run_name}")
+
+    # The namespace argument is omitted on purpose: the in-cluster runners use
+    # standalone KFP (single-user mode), which rejects namespaced requests.
     created_run = client.create_run_from_pipeline_func(
         pipeline_func=pipeline,
         arguments=arguments,

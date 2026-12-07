@@ -1,30 +1,61 @@
-stages:
-  - validate
-  - submit
+workflow:
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "development"'
 
+# Jobs run as pods on the in-cluster GitLab Runner (Kubernetes executor).
+# The runner must have the `kubernetes` tag. KFP is reached through its
+# in-cluster service address, so no port-forward is needed.
 default:
   image: python:3.10
   tags:
     - kubernetes
+  before_script:
+    - python -m pip install --upgrade pip
+    - pip install -r requirements.txt
 
-install:
+variables:
+  KFP_ENDPOINT: http://ml-pipeline.kubeflow.svc.cluster.local:8888
+
+stages:
+  - validate
+  - trigger-kubeflow
+
+# ==========================================
+# STAGE 1: VALIDATE
+# ==========================================
+validate-python-files:
   stage: validate
   script:
-    - python -m pip install --upgrade pip
-    - pip install -r requirements.txt
     - python -m compileall -q src
-
-submit-pipeline:
-  stage: submit
   rules:
-    - if: '$CI_COMMIT_BRANCH == "development"'
-      changes:
-        - src/**
-        - notebooks/**
-        - requirements.txt
-  variables:
-    KFP_ENDPOINT: http://ml-pipeline.kubeflow.svc.cluster.local:8888
+    - changes:
+        - "src/**/*"
+        - "requirements.txt"
+
+# ==========================================
+# STAGE 2: TRIGGER KUBEFLOW (VIA PYTHON)
+# ==========================================
+run-python-files-in-development:
+  stage: trigger-kubeflow
   script:
-    - python -m pip install --upgrade pip
-    - pip install -r requirements.txt
     - python src/submit_run.py
+  rules:
+    - changes:
+        - "src/**/*"
+        - "requirements.txt"
+
+# ==========================================
+# STAGE 3: TRIGGER KUBEFLOW (VIA NOTEBOOK)
+# ==========================================
+run-notebook-in-development:
+  stage: trigger-kubeflow
+  script:
+    - jupyter nbconvert --execute --to notebook --inplace notebooks/demo-pipeline.ipynb
+  artifacts:
+    name: "executed-notebook-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - notebooks/demo-pipeline.ipynb
+    expire_in: 1 week
+  rules:
+    - changes:
+        - "notebooks/**/*"

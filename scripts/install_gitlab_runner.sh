@@ -42,14 +42,47 @@ printf '%s' "$GITLAB_RUNNER_TOKEN" | kubectl create secret generic "$GITLAB_RUNN
   --from-literal=runner-registration-token= \
   --dry-run=client -o yaml | kubectl apply -f -
 
-helm repo add gitlab https://charts.gitlab.io
+helm repo add gitlab https://charts.gitlab.io --force-update
 helm repo update gitlab
+
+# The Kubernetes executor defaults to the x86_64 helper image. Pick the helper
+# image that matches the cluster node architecture so jobs also work on arm64
+# nodes (for example kind on Apple Silicon), not only on amd64 Linux/WSL hosts.
+node_arch=$(kubectl get nodes -o jsonpath='{.items[0].status.nodeInfo.architecture}')
+case "$node_arch" in
+  amd64) helper_arch="x86_64" ;;
+  arm64) helper_arch="arm64" ;;
+  *)
+    echo "Unsupported cluster node architecture: '$node_arch' (expected amd64 or arm64)." >&2
+    exit 1
+    ;;
+esac
+
+runner_version=$(helm show chart gitlab/gitlab-runner --version "$GITLAB_RUNNER_CHART_VERSION" \
+  | awk '/^appVersion:/ {print $2}')
+if [[ -z "$runner_version" ]]; then
+  echo "Could not read the GitLab Runner version from chart $GITLAB_RUNNER_CHART_VERSION." >&2
+  exit 1
+fi
+
+runner_config=$(mktemp)
+trap 'rm -f "$runner_config"' EXIT
+cat > "$runner_config" <<EOF
+[[runners]]
+  [runners.kubernetes]
+    namespace = "{{ default .Release.Namespace .Values.runners.jobNamespace }}"
+    image = "python:3.10"
+    helper_image = "registry.gitlab.com/gitlab-org/gitlab-runner/gitlab-runner-helper:${helper_arch}-v${runner_version#v}"
+EOF
+
+echo "Using GitLab Runner $runner_version with the $helper_arch helper image (node architecture: $node_arch)."
 
 helm upgrade --install "$GITLAB_RUNNER_RELEASE" gitlab/gitlab-runner \
   --namespace "$GITLAB_RUNNER_NAMESPACE" \
   --version "$GITLAB_RUNNER_CHART_VERSION" \
   --set-string "gitlabUrl=$GITLAB_URL" \
   --set-string "runners.secret=$GITLAB_RUNNER_SECRET" \
+  --set-file "runners.config=$runner_config" \
   --set "rbac.create=true" \
   --wait \
   --timeout 5m
