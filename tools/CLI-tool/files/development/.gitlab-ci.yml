@@ -2,31 +2,35 @@ workflow:
   rules:
     - if: '$CI_COMMIT_BRANCH == "development"'
 
+# Jobs run as pods on the in-cluster GitLab Runner (Kubernetes executor).
+# The runner must have the `kubernetes` tag. KFP is reached through its
+# in-cluster service address, so no port-forward is needed.
 default:
+  image: python:3.10
   tags:
-    - self-hosted
+    - kubernetes
   before_script:
-    - python3.8 -m venv venv 
-    - source venv/bin/activate
-    - pip install --upgrade pip
+    - python -m pip install --upgrade pip
+    - pip install -r requirements.txt
+
+variables:
+  KFP_ENDPOINT: http://ml-pipeline.kubeflow.svc.cluster.local:8888
 
 stages:
-  - test
+  - validate
   - trigger-kubeflow
 
 # ==========================================
-# STAGE 1: TEST
+# STAGE 1: VALIDATE
 # ==========================================
-test-python-files:
-  stage: test
+validate-python-files:
+  stage: validate
   script:
-    - echo "🚀 Running Pytest for Development..."
-    - if [ -f src/requirements.txt ]; then pip install -r src/requirements.txt; fi
-    - pip install pytest
-    - pytest src/ || echo "No tests provided or tests passed"
+    - python -m compileall -q src
   rules:
     - changes:
         - "src/**/*"
+        - "requirements.txt"
 
 # ==========================================
 # STAGE 2: TRIGGER KUBEFLOW (VIA PYTHON)
@@ -34,12 +38,11 @@ test-python-files:
 run-python-files-in-development:
   stage: trigger-kubeflow
   script:
-    - echo "⚙️ Submitting Pipeline via Python files to Development Kubeflow..."
-    - pip install kfp~=1.8.14
     - python src/submit_run.py
   rules:
     - changes:
         - "src/**/*"
+        - "requirements.txt"
 
 # ==========================================
 # STAGE 3: TRIGGER KUBEFLOW (VIA NOTEBOOK)
@@ -47,8 +50,6 @@ run-python-files-in-development:
 run-notebook-in-development:
   stage: trigger-kubeflow
   script:
-    - echo "📓 Running Notebook Pipeline on Development Kubeflow..."
-    - pip install jupyter kfp~=1.8.14
     - jupyter nbconvert --execute --to notebook --inplace notebooks/demo-pipeline.ipynb
   artifacts:
     name: "executed-notebook-$CI_COMMIT_SHORT_SHA"
