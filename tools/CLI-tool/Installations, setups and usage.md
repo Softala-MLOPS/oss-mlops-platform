@@ -12,7 +12,7 @@
 
 **📁 [Step 3: Creating repositories & Setting up the CI/CD Pipeline](#step-3-creating-the-repositories-and-setting-up-the-cicd-pipeline-with-the-tool)**
 
-**🤖 [Step 4: Setting up GitHub Actions with ARC](#step-4-setting-up-github-actions-with-arc-and-optional-local-runner)**
+**🤖 [Step 4: Setting up the CI/CD Runner (in-cluster or local)](#step-4-setting-up-the-cicd-runner-in-cluster-or-local)**
 
 **🏁 [Step 5: Starting the run on local ML-OPS Platform](#step-5-starting-runs-on-the-ml-ops-platform-instances)**  
 *Including Possible Problems:* ([link](#possible-problems))
@@ -378,7 +378,10 @@ gh auth login
 >   1. [5] Standalone KFP and Kserve
 >   2. Install local Docker registry? - no
 >   3. Install Ray? (It requires ~4 additional CPUs) - no 
->   4. Use recommended Kubernetes version
+>   4. Install the in-cluster GitHub Actions runner (ARC)? - **yes** if you use GitHub (see [Step 4, Option A](#option-a-github-actions-with-the-in-cluster-arc-runner-recommended)), otherwise no
+>   5. Use recommended Kubernetes version
+
+> **Note:** The in-cluster CI/CD runners (Step 4) submit pipelines directly to the Kubeflow Pipelines API inside the cluster without authentication. This works with the **Standalone KFP** options (3–6). The full Kubeflow options (1–2) run KFP in multi-user mode, where the API requires an authenticated user; the in-cluster runner setup does not configure that authentication.
   
 
 **The installation will take time and some of the pods can get stuck.** 
@@ -461,9 +464,9 @@ A bit of notebook troubleshooting. Depending on the environment you are running 
 
 ### How it works
 
-The tool supports both **GitHub** and **GitLab** as CI/CD platforms. At the start of the tool, you will be asked to select your preferred platform. The tool then creates the configuration repository locally and pushes it to the selected platform. When creating the configuration repository the tool also asks for environmental variables which are set up as secrets. The working repository is then created from the local configuration repository.
+The tool supports **GitHub**, **GitLab**, and **Bitbucket** as CI/CD platforms. At the start of the tool, you will be asked to select your preferred platform. The tool then creates the configuration repository locally and pushes it to the selected platform. When creating the configuration repository the tool also asks for environment variables, which are set up as platform secrets or variables. The working repository is then created from the local configuration repository.
 
-> **Note:** You need an organization (GitHub) or a group (GitLab) where you have permissions to create and modify repositories and add secrets (Owner role for example). If you don't have the configuration repository created by the tool locally, you need to clone it to the local folder where you are trying to run the tool from.
+> **Note:** You need an organization (GitHub), a group (GitLab), or a workspace (Bitbucket) where you have permissions to create and modify repositories and add secrets/variables. If you don't have the configuration repository created by the tool locally, you need to clone it to the local folder where you are trying to run the tool from.
 
 ### Run the tool on the terminal
 
@@ -475,11 +478,11 @@ The tool supports both **GitHub** and **GitLab** as CI/CD platforms. At the star
 oss-mlops-platform/tools/CLI-tool/create_gitrepo_devops_for_ml_work.sh
 ``` 
 
-1. **Select your platform** — choose `1` for GitHub or `2` for GitLab
-2. Enter the organisation/group name (you can find the exact group name inside that GitLab Group URL)
+1. **Select your platform** — choose `1` for GitHub, `2` for GitLab, or `3` for Bitbucket
+2. Enter the organization, group, or workspace slug. For GitLab, find the exact group name in the group URL; for Bitbucket, use the workspace slug.
 3. Enter the name for configuration repository 
    - Please use a naming convention for config repo and working repos (f.ex. `confJames` and `workJames`) 
-4. Create both configuration and working repositories (option 4) 
+4. Create both configuration and working repositories (press Enter for the default option 4; option 2 creates only the configuration repository)
 5. Interactively create config (option 1)
 6. Use default Kubeflow endpoint
 7. Use default Kubeflow username
@@ -487,7 +490,7 @@ oss-mlops-platform/tools/CLI-tool/create_gitrepo_devops_for_ml_work.sh
 9. You can leave remote private key empty 
 10. You don't have to specify remote cluster IP
 11. You can leave remote cluster username empty 
-12. GitHub/GitLab asks for pasting secrets, you can skip these with `enter` if you were leaving previous steps empty 
+12. The platform may ask for variables/secrets; you can leave optional values empty if you are not using them.
 13. Enter the name for working repository
 
 ### Configuration File
@@ -507,112 +510,138 @@ REMOTE_CLUSTER_SSH_IP: "192.168.1.1"
 REMOTE_CLUSTER_SSH_USERNAME: "user"
 ```
 
-The scripts sets the secrets on the organization/group level. You can set repository-level secrets that take precedent over organization-level ones if needed.
+The scripts set variables at organization level (GitHub), group level (GitLab), or workspace level (Bitbucket). On GitHub and GitLab, repository-level secrets/variables can take precedence over organization/group-level values.
 If a non-exact path for the SSH key file is passed, the script will search for the file containing the SSH key across the entire user home directory. This can be very slow on a populated drive (e.g. running the install script on bare metal Linux or MacOS).
 
 ******
 
-## Step 4: Setting up GitHub Actions with ARC and Optional Local Runner
+## Step 4: Setting up the CI/CD Runner (in-cluster or local)
 
-### Option A: GitHub Actions with ARC (recommended)
+The generated **development** pipelines run on a runner **inside the local Kubernetes cluster** by default:
 
-ARC (Actions Runner Controller) runs GitHub Actions jobs inside the Kubernetes cluster installed in Step 1. This is the recommended setup for the generated GitHub development workflows, which use the `arc-mlops` runner scale set.
+| Platform | In-cluster runner (default) | Selected in the pipeline with |
+|---|---|---|
+| GitHub | Actions Runner Controller (ARC) runner scale set | `runs-on: arc-mlops` |
+| GitLab | GitLab Runner with the Kubernetes executor | `tags: [kubernetes]` |
 
-Before installing ARC:
+An in-cluster runner starts a fresh pod for each job and reaches Kubeflow Pipelines through the cluster's internal address `http://ml-pipeline.kubeflow.svc.cluster.local:8888`. It doesn't need a `kubectl port-forward`, and your terminal doesn't have to stay open. The runner pods use no Docker-in-Docker, no Docker socket and no privileged mode. Each pod is deleted after its job.
 
-1. Make sure the local Kubernetes cluster from Step 1 is running.
-2. Set `GITHUB_CONFIG_URL` in `config.env` to the GitHub organization or working repository that will run the workflows. For example:
+You can still use a runner on your own computer instead. See the *Optional: local runner* sections below.
 
-   ```bash
-   GITHUB_CONFIG_URL="https://github.com/<OWNER>/<WORKING_REPOSITORY>"
-   ```
+> **Requirements:** the in-cluster runners need a **Standalone KFP** deployment (options 3–6 in Step 1) and a running cluster. Install the runner after Step 1, from the root of the `oss-mlops-platform` repository. The cluster needs outbound internet access to GitHub/GitLab; no inbound ports are opened.
 
-   The value in `config.env` currently points to the platform repository; change it if your working repository is elsewhere. You can also override it for one installation by running `GITHUB_CONFIG_URL="https://github.com/<OWNER>/<WORKING_REPOSITORY>" ./setup.sh`.
-3. Have a GitHub **classic personal access token (PAT)** ready with the required access to manage runners for that repository or organization. The setup prompts for it without echoing it and does not save the token in the configuration file. Do not commit or share the token.
-4. Choose one of these installation methods:
+### Option A: GitHub Actions with the in-cluster ARC runner (recommended)
 
-   - **During a fresh platform installation (recommended):** Run `./setup.sh` from the platform repository root. Choose the desired platform deployment and answer **yes** to **“Install the in-cluster GitHub Actions runner (ARC)?”**. Enter the PAT when prompted. The setup installs Helm if needed and installs ARC after the Kubernetes platform.
-   - **On an existing cluster:** Make sure `kubectl` is connected to the cluster and Helm is installed, then run the dedicated installer from the platform repository root. It prompts for the PAT without echoing it:
+#### 1. Prepare the GitHub URL and token
 
-     ```bash
-     read -s -p "GitHub classic PAT: " GITHUB_PAT
-     echo
-     export GITHUB_PAT
-     GITHUB_CONFIG_URL="https://github.com/<OWNER>/<WORKING_REPOSITORY>" ./scripts/install_arc_runner.sh
-     unset GITHUB_PAT
-     ```
+1. Decide which GitHub URL the runner is registered to:
+   - your **working repository**, for example `https://github.com/<ORG>/<WORKING_REPOSITORY>`, or
+   - your **organization**, for example `https://github.com/<ORG>`, so that all repositories in the organization can use the runner.
 
-     The installer reads the ARC scale-set settings from `.platform/.config` when present, otherwise from `config.env`. The `GITHUB_CONFIG_URL` environment value shown above overrides the configured URL for this invocation. The PAT is passed to Kubernetes as a Secret and is not written to either configuration file.
+   The runner accepts jobs only from the repository or organization it's registered to. The default value of `GITHUB_CONFIG_URL` in [`config.env`](../../config.env) points to the platform repository. Change it, or give the URL during installation as shown below.
+2. Create a GitHub **personal access token (classic)** in GitHub under **Settings > Developer settings > Personal access tokens**:
+   - repository URL: scope `repo`
+   - organization URL: scope `admin:org` (you must be an organization owner)
 
-The default runner scale set name is `arc-mlops`, matching the generated development workflows. To use a different name, update `ARC_RUNNER_SCALE_SET_NAME` in `config.env` and set the same value in the working repository's development workflows (`runs-on`).
+   The token is only stored in the Kubernetes Secret `arc-github-secret`, not in `config.env` or `.platform/.config`. Don't commit or share it.
 
-Check that the controller and runner are ready:
+#### 2. Install ARC
+
+**During the platform installation (Step 1):** answer **y** to *"Install the in-cluster GitHub Actions runner (ARC)?"*. The setup asks for the GitHub URL if `GITHUB_CONFIG_URL` is empty, and for the token without showing it. ARC is installed after the platform; Helm is installed automatically if it's missing.
+
+To give the URL without editing `config.env`:
 
 ```bash
-kubectl get pods --namespace arc-system
-kubectl get pods --namespace arc-runners
+GITHUB_CONFIG_URL="https://github.com/<ORG>/<WORKING_REPOSITORY>" ./setup.sh
 ```
 
-In GitHub, open the working repository's **Actions** tab to see job status and logs. The runner scale set only accepts jobs from the repository configured in `GITHUB_CONFIG_URL`, or from repositories in the configured organization if you used an organization URL.
+**On an already running cluster:** make sure `kubectl` points to the cluster (`kubectl config current-context` shows `kind-mlops-platform`). Install Helm if needed with `bash scripts/install_helm.sh`, then run:
 
-### Optional: GitHub self-hosted runner on your local machine
+```bash
+read -s -p "GitHub PAT: " GITHUB_PAT; echo
+export GITHUB_PAT
+GITHUB_CONFIG_URL="https://github.com/<ORG>/<WORKING_REPOSITORY>" ./scripts/install_arc_runner.sh
+unset GITHUB_PAT
+```
 
-Use this instead of ARC if you prefer to run a GitHub Actions runner directly on your computer. It is not required when ARC is installed.
+The installer reads the ARC settings (`ARC_RUNNER_SCALE_SET_NAME`, `ARC_MIN_RUNNERS`, `ARC_MAX_RUNNERS` and the pinned versions) from `.platform/.config` if it exists, otherwise from `config.env`. You can run it again later, for example to register the runner to another repository.
 
-1. In GitHub, open your working repository's **Settings > Actions > Runners**.
-2. Select **New self-hosted runner**, choose the appropriate Linux x64 image, and follow the displayed commands in your WSL/Ubuntu terminal if you are on Windows.
-3. Keep the runner process running while you want it to accept jobs. After a restart, go to the `actions-runner/` directory and run:
+#### 3. Verify
 
-   ```bash
-   ./run.sh
-   ```
+```bash
+./scripts/test_arc_runner.sh
+```
 
-The runner is registered to the repository or organization selected during setup. To move it, remove it from that location in GitHub and register it again for the new target.
-The generated development workflows use `runs-on: arc-mlops`; if you choose this local runner instead of ARC, change `runs-on` to `self-hosted` (or to the label you assigned) in those workflows in the working repository.
+The script should end with `ARC controller and scale set are healthy.` In GitHub, the runner scale set `arc-mlops` appears under the repository's (or organization's) **Settings > Actions > Runners**. One idle runner pod is kept ready (`ARC_MIN_RUNNERS=1`):
+
+```bash
+kubectl get pods --namespace arc-system    # controller and listener
+kubectl get pods --namespace arc-runners   # runner pods
+```
+
+If you change `ARC_RUNNER_SCALE_SET_NAME`, use the same value in `runs-on:` in the working repository's development workflows.
+
+> The platform repository also contains a demo workflow, [`.github/workflows/arc-demo.yml`](../../.github/workflows/arc-demo.yml). It submits the development wine-quality pipeline through ARC and waits until the Kubeflow run has finished, so a green job means the KFP run succeeded. You can start it manually from the Actions tab, and it also runs on pushes to `development`. It only gets a runner when ARC is registered to the platform repository itself.
+
+#### Optional: GitHub self-hosted runner on your local machine
+
+Use this instead of ARC only if you want the jobs to run directly on your computer.
+
+1. In GitHub, open your working repository's **Settings > Actions > Runners**, select **New self-hosted runner**, choose **Linux x64** (on Windows, use the WSL terminal) and run the displayed commands.
+2. Keep the runner running while you want it to accept jobs. After a restart, start it again in the `actions-runner/` folder with `./run.sh`.
+3. Change the development workflows in the working repository (`.github/workflows/run-*-in-development-environment.yml`):
+   - `runs-on: arc-mlops` → `runs-on: self-hosted`
+   - `KFP_ENDPOINT: http://ml-pipeline.kubeflow.svc.cluster.local:8888` → `KFP_ENDPOINT: http://localhost:8080`
+4. Keep the KFP port-forward from Step 2 running (`kubectl -n kubeflow port-forward svc/ml-pipeline-ui 8080:80`). The internal cluster address can't be reached from outside the cluster.
+
+To move a local runner to another repository, remove it in GitHub (GitHub shows the removal command) or delete the hidden `.runner` file in `actions-runner/`, then register it again with a new token.
 
 ---
 
-### Option B: GitLab CI/CD with a Kubernetes runner (recommended)
+### Option B: GitLab CI/CD with the in-cluster Kubernetes runner (recommended)
 
-GitLab's equivalent to GitHub ARC is **GitLab Runner with the Kubernetes executor**. It runs GitLab CI jobs as temporary pods in the Kubernetes cluster, so the jobs can reach Kubeflow through its in-cluster service address. Install it after Step 1, while the cluster is running.
+GitLab's counterpart to ARC is **GitLab Runner with the Kubernetes executor**. It runs each CI job as a temporary pod (image `python:3.10`) in the `gitlab-runner` namespace.
 
-#### 1. Create a GitLab project runner
+#### 1. Create a project runner in GitLab
 
-1. In your working project on GitLab, open **Settings > CI/CD > Runners** and select **New project runner**.
-2. Add the tag `kubernetes` and allow untagged jobs, then create the runner.
-3. Copy the runner authentication token (`glrt-...`). Treat it as a secret; do not commit it or share it.
+1. In your working project, open **Settings > CI/CD > Runners** and select **New project runner**.
+2. In **Tags**, enter `kubernetes`. The generated development pipeline only runs on runners that have this tag.
+3. Select **Create runner** and copy the runner authentication token (`glrt-...`). You don't need to run the registration commands GitLab shows; the installer does that. Treat the token as a secret.
 
-The generated development pipeline requires the `kubernetes` tag. The generated staging and production pipelines are untagged, so enable **Run untagged jobs** on the project runner if it should also run those pipelines.
+The staging and production pipelines have no tags and connect to a remote cluster over SSH. They run on GitLab's hosted runners. Check **Run untagged jobs** only if you also want this runner to run them.
 
-#### 2. Install GitLab Runner in Kubernetes
+#### 2. Install GitLab Runner in the cluster
 
-From the platform repository root, run the installer while your Kubernetes cluster is running:
+Make sure `kubectl` points to the cluster and Helm is installed (`bash scripts/install_helm.sh` if needed). Then run:
 
 ```bash
 ./scripts/install_gitlab_runner.sh
 ```
 
-When prompted, paste the runner authentication token (`glrt-...`) from GitLab. The token is entered without echo and stored in a Kubernetes Secret, not in a Helm values file or the repository. The installer uses the official GitLab Runner Helm chart (version `0.94.3` by default) and the Kubernetes executor. Runner tags and the untagged-job setting are controlled by the project runner settings in GitLab, so make sure the runner has the `kubernetes` tag and enable **Run untagged jobs** if it should also run staging and production pipelines.
+Paste the `glrt-...` token when prompted; it isn't shown on screen. The installer:
 
-For self-managed GitLab, set `GITLAB_URL` before running the script:
+- stores the token in the Kubernetes Secret `gitlab-runner-auth`, not in Helm values or the repository
+- installs the official GitLab Runner Helm chart (version `0.94.3` by default) with the Kubernetes executor
+- selects the job helper image to match the cluster node architecture (amd64 or arm64), so it works on Linux/WSL as well as Apple Silicon Macs
 
-```bash
-GITLAB_URL="https://gitlab.example.com" ./scripts/install_gitlab_runner.sh
-```
+For self-managed GitLab, set the URL: `GITLAB_URL="https://gitlab.example.com" ./scripts/install_gitlab_runner.sh`. You can override the chart version, namespace, release name and Secret name with `GITLAB_RUNNER_CHART_VERSION`, `GITLAB_RUNNER_NAMESPACE`, `GITLAB_RUNNER_RELEASE` and `GITLAB_RUNNER_SECRET`. The token can also be given in `GITLAB_RUNNER_TOKEN`, but the prompt keeps it out of your shell history. Re-running the script updates the existing installation.
 
-The script can also receive the token through `GITLAB_RUNNER_TOKEN`, but prompting is preferred to avoid exposing it in shell history. The chart version, namespace, release name, and Secret name can be changed with `GITLAB_RUNNER_CHART_VERSION`, `GITLAB_RUNNER_NAMESPACE`, `GITLAB_RUNNER_RELEASE`, and `GITLAB_RUNNER_SECRET`.
-
-Verify that the runner pod is ready:
+#### 3. Verify
 
 ```bash
 kubectl get pods --namespace gitlab-runner
 ```
 
+The `gitlab-runner-...` pod should be `Running`, and the runner should show as online (green) in GitLab under **Settings > CI/CD > Runners**. Job pods (`runner-...`) appear in the same namespace while a pipeline runs.
+
 #### Optional: Run GitLab Runner locally with the Shell executor
 
-Use this instead of the Kubernetes runner only if you specifically want CI jobs to run directly on your computer. With the Shell executor, jobs use the host's Python environment; the provided staging and production pipelines require Python 3.8.
+Use this instead of the Kubernetes runner only if you want the jobs to run directly on your computer (Ubuntu/WSL).
 
-Install Python 3.8 on Ubuntu/WSL:
+##### 1. Install Python 3.8 (required before runner setup)
+
+> **Why is this needed for GitLab and the Bitbucket development runner, but not hosted runners?**
+> GitHub Actions and Bitbucket cloud steps use a separately provisioned Python environment/container. GitLab Runner and the Bitbucket development runner use the host's system Python; Ubuntu 24 ships with Python 3.12 by default. Since the generated pipelines use `kfp~=1.8.x`, Python 3.8 is required on those self-hosted runner machines.
 
 ```bash
 sudo apt-get install software-properties-common -y
@@ -622,7 +651,7 @@ sudo apt-get install python3.8 python3.8-venv python3.8-distutils -y
 python3.8 --version
 ```
 
-Install the GitLab Runner binary and set it up as a user service:
+##### 2. Install and register GitLab Runner
 
 ```bash
 sudo curl -L --output /usr/local/bin/gitlab-runner \
@@ -631,19 +660,57 @@ sudo chmod +x /usr/local/bin/gitlab-runner
 gitlab-runner install --user-service --working-directory="$HOME"
 ```
 
-In the GitLab project, create a project runner as above, then register it with the authentication token:
+Create a project runner as in step 1 above, using the tag `kubernetes`, and register it. When prompted for the executor, enter `shell`:
 
 ```bash
 gitlab-runner register --url https://gitlab.com --token <RUNNER_AUTH_TOKEN>
 ```
 
-When prompted for the executor, enter `shell`. Run the runner in a terminal while you want it to accept jobs:
+Because background services often fail in WSL (`exit status 5`), run the runner in a terminal and leave it open while you want it to accept jobs:
 
 ```bash
 gitlab-runner run
 ```
 
-The generated development pipeline has the `kubernetes` tag. For this local runner, configure that same tag on the runner in GitLab (or change the pipeline tag to match). Enable untagged jobs if you also want to run the generated staging and production pipelines.
+##### 3. Adapt the development pipeline
+
+The Shell executor ignores `image:` and runs the jobs with your computer's Python, outside the cluster. In the working repository's `.gitlab-ci.yml` on the `development` branch, change the `default` and `variables` sections to:
+
+```yaml
+default:
+  tags:
+    - kubernetes
+  before_script:
+    - python3.8 -m venv venv
+    - source venv/bin/activate
+    - python -m pip install --upgrade pip
+    - pip install -r requirements.txt
+
+variables:
+  KFP_ENDPOINT: http://localhost:8080
+```
+
+Keep the KFP port-forward from Step 2 running (`kubectl -n kubeflow port-forward svc/ml-pipeline-ui 8080:80`).
+
+---
+
+### Option C: For Bitbucket (Bitbucket Pipelines)
+
+The generated Bitbucket pipeline uses a **self-hosted Linux Shell runner** for the `development` branch. The runner executes jobs on your Ubuntu/WSL machine; for a pipeline run to submit to local Kubeflow, that platform must already be running and reachable from the runner (for example, through the required `localhost:8080` port-forward). The `staging` and `production` branches use Bitbucket cloud runners and connect to a remote Kubeflow server through SSH.
+
+1. In Bitbucket, open **Workspace settings → Pipelines → Workspace runners → Add runner**.
+2. Choose **Linux Shell** and keep the labels `self.hosted` and `linux.shell`.
+3. Download the runner archive. From the root directory of your cloned `oss-mlops-platform` repository, run the setup script and provide the archive path when prompted:
+   ```bash
+   bash tools/CLI-tool/bitbucket/install_local_runner.sh
+   ```
+   The script extracts the runner under `~/atlassian-bitbucket-pipelines-runner`. It checks for Python 3.8, which the generated `development` pipeline uses; install it first if it is missing.
+4. Follow the runner wizard's instructions to start the runner from its extracted directory. Do not run it with `sudo`. Leave the runner process running while you want it to accept jobs; Bitbucket should show it as **ONLINE**.
+5. Push a change to the `development` branch to run a pipeline on this machine. The runner is specific to Bitbucket and does not require installing a GitLab Runner.
+
+If you are only testing the CLI tool's login or repository creation, you do not need to install or start a runner. The runner and Kubeflow are needed when you want to run the generated `development` pipeline.
+
+The CLI tool creates configuration variables at workspace level. For remote `staging`/`production` pipelines, the required SSH variables are `REMOTE_CLUSTER_SSH_IP`, `REMOTE_CLUSTER_SSH_USERNAME`, and the secured, base64-encoded `REMOTE_CLUSTER_SSH_PRIVATE_KEY_B64`. The CLI tool sets these when given a private-key file path.
 
 ---
 
@@ -669,7 +736,7 @@ To test the source code-based pipelines:
 > If the change is made on the development branch, it will trigger a run on the local installation  
 > If the change is on the staging or production branch, it will trigger a run on the full installation
 
-If everything is in order, pushing a change to your working repository starts the configured runner: GitHub ARC or GitLab's Kubernetes executor runs jobs in the local Kubernetes cluster. The optional GitHub self-hosted runner or GitLab Shell executor runs jobs directly on your computer.
+If everything is in order, pushing a commit starts the pipeline configured for that platform and branch. On GitHub and GitLab, `development` runs on the in-cluster runner (ARC or the GitLab Kubernetes runner) unless you switched to a local runner. For Bitbucket, `development` uses the self-hosted runner; `staging` and `production` use Bitbucket cloud runners.
 
 ### Verifying the run and debugging
 
@@ -678,11 +745,12 @@ If everything is in order, pushing a change to your working repository starts th
    - **GitHub Actions:** Open the working repository and click on the `Actions` tab. Find the latest run and check if it has started successfully. If the run failed, open it to check the logs and debug.
 
    - **GitLab CI/CD:** Open the working repository and click on `Build > Pipelines` from the left sidebar. Find the latest pipeline and check its status. If it failed, click into the job to view logs and debug.
+   - **Bitbucket Pipelines:** Open the repository's **Pipelines** page and inspect the latest run and its step logs.
 
    ![GitHub Actions tab](../resources/screenshots/GitHubActionSuccess.png)
 
 2. **Checking Kubeflow Pipeline UI:**
-    - Open the Kubeflow instance on [localhost:8080](http://localhost:8080/)
+    - Open the Kubeflow instance on [localhost:8080](http://localhost:8080/) (requires the port-forward from Step 2)
     - Navigate to the runs tab and find the pipeline run triggered by your latest commit
     - Monitor the execution and logs to confirm it is running as expected
   
@@ -691,18 +759,20 @@ If everything is in order, pushing a change to your working repository starts th
 3. **If the run hasn't started:**
     - Verify that the commit was pushed to the correct branch
     - Ensure the CI/CD workflow is configured correctly
-    - Check the logs in GitHub Actions / GitLab CI UI and Kubeflow UI for error messages
-    - **GitHub with ARC:** Check that the ARC controller and runner pods are ready in the `arc-system` and `arc-runners` namespaces.
-    - **Optional local GitHub runner:** Make sure the `./run.sh` process is running in the `actions-runner/` directory.
-    - **GitLab Kubernetes runner:** Check that the runner pod is ready in the `gitlab-runner` namespace; also check for job pods in that namespace. If it is not installed yet, run `./scripts/install_gitlab_runner.sh` from the platform repository.
-    - **Optional local GitLab runner:** Make sure the `gitlab-runner run` process is still running in your terminal.
+    - Check the logs in the GitHub Actions / GitLab CI / Bitbucket Pipelines UI and Kubeflow UI for error messages
+    - **GitHub with ARC:** a job waiting for a runner (*"Waiting for a runner to pick up this job"*) usually means that `runs-on` doesn't match the scale set name (`arc-mlops`), or that ARC is registered to a different repository/organization. Run `./scripts/test_arc_runner.sh` and check the listener logs: `kubectl logs -n arc-system -l app.kubernetes.io/component=runner-scale-set-listener`.
+    - **GitLab Kubernetes runner:** a job stuck as *pending* usually means the runner has no `kubernetes` tag or is offline. Check `kubectl get pods -n gitlab-runner` and the runner logs: `kubectl logs -n gitlab-runner deploy/gitlab-runner`.
+    - **Local runners:** Make sure the runner process (`./run.sh` or `gitlab-runner run`) and the KFP port-forward are still running.
+    - **Bitbucket development only:** Make sure the self-hosted runner process is running and shows as **ONLINE** in Workspace settings → Pipelines → Workspace runners
 
 ### Possible problems
 
-**GitHub Actions:** If commit fails due to the wrong python version, go to `.github/workflows` → `run-notebook-in-development-environment.yml`, and delete this part of the code: 
-```yaml
-  with:
-      python-version: 3.8
+**Jobs on an in-cluster runner can't connect to Kubeflow:** the in-cluster address only works with the Standalone KFP deployment options (3–6). Check that the service exists with `kubectl get svc ml-pipeline -n kubeflow`.
+
+**The run fails at the deploy-model step because the `wine-quality` inference service already exists:** the source code-based pipeline updates an existing service automatically. For the notebook-based pipeline, delete the old service first:
+
+```bash
+kubectl delete inferenceservice wine-quality -n kserve-inference
 ```
 
-**GitLab CI/CD with the local Shell executor:** If the runner fails with `externally-managed-environment` when installing pip packages, verify that Python 3.8 is installed and available to the runner. See [the optional local GitLab runner setup](#optional-run-gitlab-runner-locally-with-the-shell-executor).
+**GitLab CI/CD with the local Shell executor:** If the runner fails with `externally-managed-environment` when installing pip packages, it means Python 3.8 was not installed before registering the runner, or the pipeline doesn't use the virtual environment. Complete the steps in [the optional local GitLab runner setup](#optional-run-gitlab-runner-locally-with-the-shell-executor).
