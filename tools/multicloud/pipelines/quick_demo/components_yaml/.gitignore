@@ -1,0 +1,4 @@
+# Compiled component definitions are regenerated at import time; do not
+# commit them.
+*
+!.gitignore
