@@ -1,0 +1,59 @@
+apiVersion: networking.istio.io/v1
+kind: VirtualService
+metadata:
+  name: platform-routes
+  namespace: istio-system
+spec:
+  gateways:
+  - kubeflow/kubeflow-gateway
+  hosts:
+  - '*'
+  http:
+  - match:
+    - port: 443
+      uri:
+        prefix: /mlflow/
+    rewrite:
+      uri: /
+    route:
+    - destination:
+        host: mlflow.mlflow.svc.cluster.local
+        port:
+          number: 5000
+  - match:
+    - port: 443
+      uri:
+        prefix: /grafana/
+    route:
+    - destination:
+        host: grafana.monitoring.svc.cluster.local
+        port:
+          number: 3000
+  - match:
+    - port: 443
+      uri:
+        prefix: /prometheus/
+    route:
+    - destination:
+        host: prometheus-service.monitoring.svc.cluster.local
+        port:
+          number: 8080
+  - match:
+    - port: 443
+      uri:
+        prefix: /minio/
+    rewrite:
+      uri: /
+    route:
+    - destination:
+        host: minio-service.kubeflow.svc.cluster.local
+        port:
+          number: 9000
+  - match:
+    - port: 443
+    route:
+    - destination:
+        host: ml-pipeline-ui.kubeflow.svc.cluster.local
+        port:
+          number: 80
+

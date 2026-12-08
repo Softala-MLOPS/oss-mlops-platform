@@ -3,20 +3,20 @@ set -eo pipefail
 DIR="$(dirname "$(readlink -f "$0")")"
 
 # envsubst
-command -v envsubst >/dev/null 2>&1 || { echo "Asennetaan gettext-base..."; sudo apt-get update -qq && sudo apt-get install -y gettext-base; }
+command -v envsubst >/dev/null 2>&1 || { echo "Installing gettext-base..."; sudo apt-get update -qq && sudo apt-get install -y gettext-base; }
 
-# Syötteet + validointi
+# Inputs + validation
 read -p "Let's Encrypt email: " EMAIL
-read -p "Public domain (esim. 195.148.21.146.sslip.io): " DOMAIN
+read -p "Public domain (e.g. 195.148.21.146.sslip.io): " DOMAIN
 if [ -z "$EMAIL" ] || [ -z "$DOMAIN" ]; then
-  echo "Virhe: email ja domain ovat pakollisia."; exit 1
+  echo "Error: email and domain are required."; exit 1
 fi
 
-read -p "Issuer: [1] staging (oletus)  [2] prod: " CHOICE
+read -p "Issuer: [1] staging (default)  [2] prod: " CHOICE
 if [ "$CHOICE" = "2" ]; then
   ISSUER=letsencrypt-prod
-  read -p "VAROITUS: prod on rate-limitattu. Ajoitko stagingin jo onnistuneesti? [y/N]: " OK
-  [ "$OK" = "y" ] || { echo "Keskeytetty — aja staging ensin."; exit 1; }
+  read -p "WARNING: prod is rate-limited. Did you already run staging successfully? [y/N]: " OK
+  [ "$OK" = "y" ] || { echo "Aborted — run staging first."; exit 1; }
 else
   ISSUER=letsencrypt-staging
 fi
@@ -32,6 +32,6 @@ envsubst < "$DIR/issuers/clusterissuer-$ISSUER.yaml" | kubectl apply -f -
 echo "==> Certificate (domain: $DOMAIN)"
 sed "s/letsencrypt-staging/$ISSUER/" "$DIR/certificates/certificate-letsencrypt.yaml" | envsubst | kubectl apply -f -
 
-echo "==> Odotetaan serttiä..."
+echo "==> Waiting for certificate..."
 kubectl wait --for=condition=Ready certificate/mlops-tls -n istio-system --timeout=300s
-echo "Valmis: mlops-tls Ready (issuer: $ISSUER, domain: $DOMAIN)."
+echo "Done: mlops-tls Ready (issuer: $ISSUER, domain: $DOMAIN)."

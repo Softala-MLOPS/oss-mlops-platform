@@ -8,6 +8,7 @@ spec:
   commonName: ${DOMAIN}
   dnsNames:
     - ${DOMAIN}
+    - minio.${DOMAIN}
   issuerRef:
     name: letsencrypt-staging   # switch to letsencrypt-prod once staging works
     kind: ClusterIssuer
