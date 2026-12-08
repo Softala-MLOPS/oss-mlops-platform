@@ -1,0 +1,18 @@
+# Bind the Istio ingress gateway to host ports 80/443 on the kind node.
+# The base platform ships istio-ingressgateway as a ClusterIP service, so
+# nothing listens on node ports 80/443 and ACME HTTP-01 and external HTTPS fail.
+# maxSurge:0 terminates the old pod before the new one to avoid a hostPort clash.
+spec:
+  strategy:
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  template:
+    spec:
+      containers:
+      - name: istio-proxy
+        ports:
+        - containerPort: 8080
+          hostPort: 80
+        - containerPort: 8443
+          hostPort: 443

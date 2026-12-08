@@ -26,6 +26,10 @@ echo "==> Gateway + redirect"
 kubectl apply -f "$DIR/gateway/kubeflow-gateway-tls.yaml"
 kubectl apply -f "$DIR/gateway/virtualservice-redirect.yaml"
 
+echo "==> Binding ingress gateway to host ports 80/443"
+kubectl patch deploy istio-ingressgateway -n istio-system --type strategic --patch-file "$DIR/gateway/ingressgateway-hostport.yaml"
+kubectl rollout status deploy istio-ingressgateway -n istio-system --timeout=120s
+
 echo "==> Issuer: $ISSUER"
 envsubst < "$DIR/issuers/clusterissuer-$ISSUER.yaml" | kubectl apply -f -
 
