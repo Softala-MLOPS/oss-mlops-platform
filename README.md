@@ -7,10 +7,9 @@ Welcome to the OSS MLOps Platform, a comprehensive suite designed to streamline 
 ## Overview of Project Structure
 
 - **Setup Scripts**
-
   - **Platform setup**
-   - [`setup.sh`](setup.sh): The primary script to install and configure the platform on your local machine.
-   - [`setup.md`](setup.md): Detailed documentation for platform setup and testing procedures.
+    - [`setup.sh`](setup.sh): The primary script to install and configure the platform on your local machine.
+    - [`setup.md`](setup.md): Detailed documentation for platform setup and testing procedures.
 
 - **Deployment Resources**
   - [`deployment/`](deployment): Contains Kubernetes deployment manifests and configurations for Infrastructure as Code (IaC) practices.
