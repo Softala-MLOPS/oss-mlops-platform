@@ -8,7 +8,7 @@ Welcome to the OSS MLOps Platform, a comprehensive suite designed to streamline 
 
 - **Setup Scripts**
 
- --**Platform setup**
+ -- **Platform setup**
   - [`setup.sh`](setup.sh): The primary script to install and configure the platform on your local machine.
   - [`setup.md`](setup.md): Detailed documentation for platform setup and testing procedures.
 
