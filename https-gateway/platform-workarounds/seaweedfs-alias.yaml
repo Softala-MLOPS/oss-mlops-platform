@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: seaweedfs
+  namespace: kubeflow
+  labels:
+    app: seaweedfs-alias-to-minio
+spec:
+  externalName: minio-service.kubeflow.svc.cluster.local
+  sessionAffinity: None
+  type: ExternalName
+
