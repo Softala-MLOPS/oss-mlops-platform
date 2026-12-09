@@ -11,7 +11,7 @@ Welcome to the OSS MLOps Platform, a comprehensive suite designed to streamline 
     - [`setup.sh`](setup.sh): The primary script to install and configure the platform on your local machine.
     - [`setup.md`](setup.md): Detailed documentation for platform setup and testing procedures.
   - **HTTPS setup (optional but recommended)**
-    - [`https-gateway/setup-https.sh`](https-gateway/setup-https.sh): Script to install the HTTPS gateway on the platform. You must set up the platform first, along with a few other prerequisites. see the [documentation](https-gateway/README.md) below.
+    - [`https-gateway/setup-https.sh`](https-gateway/setup-https.sh): Script to install the HTTPS gateway on the platform. You must set up the platform first, along with a few other prerequisites. See the [documentation](https-gateway/README.md) below.
     - [`https-gateway/README.md`](https-gateway/README.md): Full documentation for the HTTPS gateway: architecture, installation, routing, demo and troubleshooting.
 
 - **Deployment Resources**
